@@ -7,6 +7,7 @@ pinned as an exact off switch against an independent unsmoothed reference.
 
 import logging
 
+import dask.array as dsa
 import numpy as np
 import pandas as pd
 import pytest
@@ -105,6 +106,86 @@ def test_the_smoothing_off_switches_and_the_rejected_window():
     assert _smooth_climatology_circular(monthly, SeasonalCycle("month", 12, 30.0), 21) is monthly
     with pytest.raises(ConfigurationError, match="spans 366 of the 366 rows"):
         _smooth_climatology_circular(clim, DAILY_CYCLE, 366)
+
+
+@pytest.mark.parametrize("calendar,expected", [("standard", [0, 0]), ("360_day", [6, -6])])
+def test_monthly_window_uses_the_calendar_month_length(calendar, expected):
+    time = xr.date_range("2000-01-01", periods=24, freq="MS", calendar=calendar, use_cftime=True)
+    field = xr.DataArray(np.where(time.month == 1, 12, 0).astype(np.float32), dims="time", coords={"time": time})
+    ds = marEx.anomaly.compute(
+        field.chunk({"time": 6}), method="fixed_baseline", smooth_days=45, dimensions={"time": "time"}
+    ).compute()
+
+    np.testing.assert_array_equal(ds.dat_anomaly.values.reshape(2, 12)[:, :2], np.tile(expected, (2, 1)))
+    np.testing.assert_array_equal(ds.dat_anomaly.values.reshape(2, 12)[:, 2:], 0)
+
+
+@pytest.mark.parametrize("calendar,year_days", [("360_day", 360), ("noleap", 365)])
+@pytest.mark.parametrize("pulse", [False, True])
+def test_subdaily_fixed_baseline_wraps_each_clock_phase_over_the_physical_year(calendar, year_days, pulse):
+    time = xr.date_range("2000-01-01T03:00", periods=8 * year_days, freq="6h", calendar=calendar, use_cftime=True)
+    phases = np.array([0, 10, 20, 30], dtype=np.float32)
+    year = np.tile(phases, (year_days, 1))
+    if pulse:
+        year[0, 0] += 42
+    field = xr.DataArray(np.tile(year.ravel(), 2), dims="time", coords={"time": time}).chunk({"time": 160})
+    ds = marEx.anomaly.compute(field, method="fixed_baseline", smooth_days=21, dimensions={"time": "time"}).compute()
+
+    windows = (np.arange(year_days)[:, None] + np.arange(-10, 11)) % year_days
+    expected = year - year[windows].mean(axis=1)
+    np.testing.assert_array_equal(ds.dat_anomaly.values, np.tile(expected.ravel(), 2))
+
+
+@pytest.mark.parametrize("smooth_days", [None, 1, 21])
+def test_fixed_baseline_preserves_missing_reference_slots(smooth_days):
+    ref = pd.date_range("2001-01-01T03:00", periods=40, freq="6h").delete(13)
+    target = pd.date_range("2002-01-01T03:00", periods=40, freq="6h")
+    time = ref.append(target)
+    values = time.hour.to_numpy(dtype=np.float32)
+    values[17] = np.nan
+    field = xr.DataArray(values, dims="time", coords={"time": time}).chunk({"time": 10})
+    ds = marEx.anomaly.compute(
+        field,
+        method="fixed_baseline",
+        dimensions={"time": "time"},
+        reference_period=(2001, 2001),
+        smooth_days=smooth_days,
+        validate=False,
+    ).compute()
+
+    expected = np.zeros(target.size, dtype=np.float32)
+    expected[[13, 18]] = np.nan  # One absent 09:00 timestamp and one observed slot with a missing value.
+    np.testing.assert_array_equal(ds.dat_anomaly.sel(time="2002").values, expected)
+
+
+@pytest.mark.parametrize("method", ["fixed_baseline", "detrend_fixed_baseline"])
+def test_reference_period_with_a_chunked_auxiliary_time_coordinate(method):
+    time = pd.date_range("2000-01-01", periods=24, freq="MS")
+    values = np.tile(np.arange(12, dtype=np.float32), 2) + np.repeat(np.array([0, 100], dtype=np.float32), 12)
+    field = xr.DataArray(
+        values,
+        dims="record",
+        coords={"record": np.arange(900, 924), "valid_at": ("record", time.values)},
+    ).chunk({"record": 6})
+    assert field.valid_at.chunks is not None
+    ds = marEx.anomaly.compute(
+        field,
+        method=method,
+        dimensions={"time": "record"},
+        coordinates={"time": "valid_at"},
+        reference_period=(2000, 2000),
+        smooth_days=1,
+        force_zero_mean=False,
+    ).compute()
+
+    if method == "detrend_fixed_baseline":
+        year_fraction = time.year + (time.dayofyear - 1) / np.where(time.is_leap_year, 366, 365)
+        design = np.column_stack([np.ones(time.size), year_fraction - np.mean(year_fraction)])
+        coefficients = np.linalg.lstsq(design, values, rcond=None)[0]
+        values = values - (design @ coefficients).astype(np.float32)
+    np.testing.assert_array_equal(ds.record, field.record)
+    np.testing.assert_array_equal(ds.valid_at, time.values)
+    np.testing.assert_allclose(ds.dat_anomaly.values, values - np.tile(values[:12], 2), rtol=0, atol=2e-5)
 
 
 def test_smooth_days_one_matches_an_independent_unsmoothed_reference():
@@ -403,3 +484,117 @@ def test_mask_attrs_are_its_own():
 
         check(failures, method, row)
     assert_no_failures(failures)
+
+
+def _chunked_field(n_days=1461, shape=(4, 24, 36), chunks=None):
+    time = pd.date_range("2000-01-01", periods=n_days, freq="D")
+    rng = np.random.default_rng(0)
+    values = rng.normal(size=(n_days, *shape)).astype(np.float32)
+    field = xr.DataArray(
+        values,
+        dims=("time", "depth", "lat", "lon"),
+        coords={"time": time, "depth": np.arange(shape[0]), "lat": np.arange(shape[1]), "lon": np.arange(shape[2])},
+    )
+    return field.chunk(chunks or {"time": 10, "depth": 2, "lat": 12, "lon": 18})
+
+
+def test_circular_smoothing_keeps_the_spatial_chunks():
+    """A window of 31 must not split a tile: tasks scale with tiles, so a split multiplies the whole stage."""
+    clim = _chunked_field(366, chunks={"time": -1, "depth": 2, "lat": 12, "lon": 18}).rename(time="dayofyear")
+    clim = clim.assign_coords(dayofyear=np.arange(1, 367))
+    smoothed = _smooth_climatology_circular(clim, DAILY_CYCLE, 31)
+    assert smoothed.chunksizes["depth"] == clim.chunksizes["depth"]
+    assert smoothed.chunksizes["lat"] == clim.chunksizes["lat"]
+    assert smoothed.chunksizes["lon"] == clim.chunksizes["lon"]
+
+
+def test_circular_smoothing_values_do_not_depend_on_the_tile():
+    clim = _chunked_field(366, chunks={"time": -1, "depth": 2, "lat": 12, "lon": 18}).rename(time="dayofyear")
+    clim = clim.assign_coords(dayofyear=np.arange(1, 367))
+    clim = clim.where(clim.lat != 3)  # a NaN column
+    tiled = _smooth_climatology_circular(clim, DAILY_CYCLE, 31).compute()
+    whole = _smooth_climatology_circular(clim.chunk({"depth": -1, "lat": -1, "lon": -1}), DAILY_CYCLE, 31).compute()
+    assert tiled.dtype == whole.dtype
+    assert tiled.values.tobytes() == whole.values.tobytes()
+
+
+@pytest.mark.parametrize("n_days", [1461, 7305])
+def test_subtraction_keeps_the_input_spatial_chunks(n_days):
+    """The climatology's tile must not reach the anomaly, or tasks grow as record length squared."""
+    field = _chunked_field(n_days)
+    result = _compute_anomaly_fixed_baseline(
+        field,
+        dimensions={"time": "time", "x": "lon", "y": "lat"},
+        coordinates={"time": "time", "x": "lon", "y": "lat"},
+        smooth_days=31,
+    )
+    anomaly = result["dat_anomaly"]
+    assert anomaly.chunksizes["depth"] == field.chunksizes["depth"]
+    assert anomaly.chunksizes["lat"] == field.chunksizes["lat"]
+    assert anomaly.chunksizes["lon"] == field.chunksizes["lon"]
+
+
+def _sparse_clim(length=366, n_x=6, seed=1):
+    """One finite day, all NaN, isolated finite days, a NaN season, and two complete cells."""
+    data = np.random.default_rng(seed).normal(size=(length, n_x)).astype(np.float32)
+    data[:, 0] = np.nan
+    data[100, 0] = 2.5
+    data[:, 1] = np.nan
+    isolated = np.ones(length, dtype=bool)
+    isolated[::40] = False
+    data[isolated, 2] = np.nan
+    data[150:250, 3] = np.nan
+    return xr.DataArray(data, dims=("dayofyear", "x"), coords={"dayofyear": np.arange(1, length + 1)})
+
+
+@pytest.mark.parametrize("smooth_days", [5, 30, 31])
+def test_the_tile_keeping_kernel_matches_the_numpy_kernel_bit_for_bit(smooth_days):
+    """A window needs only one finite day: the numpy path is xarray's own min_periods=1 rolling mean."""
+    clim = _sparse_clim()
+    from_numpy = _smooth_climatology_circular(clim, DAILY_CYCLE, smooth_days)
+    from_dask = _smooth_climatology_circular(clim.chunk({"dayofyear": -1, "x": 2}), DAILY_CYCLE, smooth_days).compute()
+    assert from_dask.dtype == from_numpy.dtype
+    assert from_dask.values.tobytes() == from_numpy.values.tobytes()
+
+
+def test_a_finer_climatology_tile_does_not_reach_the_anomaly(monkeypatch):
+    """Short records do not shred the tile on their own, so force the fine tile the long records get."""
+    import marEx.anomaly.fixed_baseline as fixed_baseline
+
+    smooth = fixed_baseline._smooth_climatology_circular
+    monkeypatch.setattr(
+        fixed_baseline,
+        "_smooth_climatology_circular",
+        lambda clim, cycle, smooth_days, **kwargs: smooth(clim, cycle, smooth_days, **kwargs).chunk(
+            {"depth": 1, "lat": 3, "lon": 3}
+        ),
+    )
+    field = _chunked_field(731)
+    anomaly = _compute_anomaly_fixed_baseline(
+        field,
+        dimensions={"time": "time", "x": "lon", "y": "lat"},
+        coordinates={"time": "time", "x": "lon", "y": "lat"},
+        smooth_days=31,
+    )["dat_anomaly"]
+    assert anomaly.chunksizes["depth"] == field.chunksizes["depth"]
+    assert anomaly.chunksizes["lat"] == field.chunksizes["lat"]
+    assert anomaly.chunksizes["lon"] == field.chunksizes["lon"]
+
+
+def test_subtraction_preserves_a_differently_chunked_coordinate():
+    from marEx.core.seasonal_apply import apply_seasonal_field
+
+    field = xr.DataArray(
+        dsa.zeros((10, 4, 6), chunks=(10, 2, 3), dtype="f4"),
+        dims=("time", "lat", "lon"),
+        coords={"area": (("lon", "lat"), dsa.ones((6, 4), chunks=(6, 4)))},
+    )
+    clim = xr.DataArray(
+        dsa.zeros((366, 4, 6), chunks=(366, 1, 1), dtype="f4"),
+        dims=("dayofyear", "lat", "lon"),
+        coords={"dayofyear": DAILY_CYCLE.labels},
+    )
+    anomaly = apply_seasonal_field(field, clim, np.arange(1, 11), timedim="time", cycledim="dayofyear", operation="subtract")
+    assert anomaly.chunks == field.chunks
+    assert anomaly.area.chunks == field.area.chunks
+    xr.testing.assert_identical(anomaly.area, field.area)

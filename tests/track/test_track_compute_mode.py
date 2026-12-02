@@ -19,14 +19,18 @@ import weakref
 from pathlib import Path
 
 import dask
+import dask.array as da
 import numpy as np
 import pytest
 import xarray as xr
+import zarr
+from dask.callbacks import Callback
 
 import marEx
-from marEx.core.compute_mode import Materialiser
+from marEx.core.compute_mode import Materialiser, prepare_zarr_datetime_coords
 from marEx.exceptions import ConfigurationError
 from marEx.track import merge_split as _merge_split
+from marEx.track.region_writer import ObjectIDRegionWriter
 
 from .._recorders import PersistRecorder
 from ..conftest import released
@@ -498,7 +502,6 @@ class _MetadataCensus:
 
 def _census_run(data_bin, mask, monkeypatch, chunk_census=None, **kwargs):
     """One streaming run under the metadata census and, on the gridded leg, the merge-loop chunk census."""
-    import dask.array as da
     from distributed import Client
 
     census = _MetadataCensus()
@@ -707,3 +710,366 @@ def test_extra_property_is_relabelled_by_lookup(client, tmp_path, monkeypatch):
 
         check(failures, mode, row)
     assert_no_failures(failures)
+
+
+def test_restore_keeps_the_datetime_precision_of_the_staged_array():
+    times = np.array(["2000-01-01", "2000-01-02"], dtype="datetime64[ns]")
+    staged = xr.DataArray([1, 2], dims="time", coords={"time": times})
+    reopened = staged.assign_coords(time=times.astype("datetime64[us]"))
+    assert Materialiser._restore(reopened, staged).time.dtype == np.dtype("datetime64[ns]")
+
+
+@pytest.mark.parametrize(
+    ("name", "label", "key"),
+    [(None, "field", "field"), ("ID_field", "field", "field"), ("ID_field", "time", "__time"), (None, "x", "_x")],
+)
+def test_materialiser_uses_a_private_variable_key(tmp_path, name, label, key):
+    source = xr.DataArray([[1, 2], [3, 4]], name=name, dims=("time", "x"), coords={"time": [0, 1], "_time": ("time", [2, 3])})
+    staged = Materialiser("streaming", tmp_path).stage(source.chunk({"time": 1}), label, preserve_chunks=True)
+
+    store = zarr.open_group(str(tmp_path / f"{label}.zarr"), mode="r")
+    assert set(store.array_keys()) == {key, "time", "_time"}
+    assert staged.name == name
+    xr.testing.assert_identical(staged.compute(), source)
+
+
+@pytest.fixture(
+    params=[
+        pytest.param({"_FillValue": np.nan}, id="nan-fill"),
+        pytest.param({"_FillValue": 946684800}, id="timestamp-fill"),
+        pytest.param({"scale_factor": 2}, id="scale-factor"),
+        pytest.param({"add_offset": 1.5}, id="add-offset"),
+        pytest.param({"missing_value": 946684800}, id="missing-value"),
+        pytest.param({"fill_value": np.nan}, id="zarr-fill"),
+    ],
+)
+def packed_time_encoding(request):
+    return {"dtype": np.float32, "units": "seconds since 2000-01-01", **request.param}
+
+
+def _second_precision_times():
+    return np.datetime64("2000-01-01", "s") + np.array([0, 1, 3, 5, 7, 9], dtype="timedelta64[s]")
+
+
+def test_prepare_zarr_datetime_coords_replaces_inherited_encoding():
+    times = _second_precision_times()
+    ds = xr.Dataset(coords={"time": times, "observed_at": ("time", times)}).chunk({"time": 2})
+    inherited = {
+        "dtype": np.float32,
+        "units": "seconds since 2000-01-01",
+        "_Unsigned": "true",
+        "chunks": (6,),
+        "filters": ["upstream"],
+    }
+    for coord in ds.coords.values():
+        coord.encoding = inherited.copy()
+    prepared = prepare_zarr_datetime_coords(ds)
+
+    for name in ds.coords:
+        assert prepared[name].encoding == {"units": "seconds since 1970-01-01", "dtype": np.int64}
+        assert ds[name].encoding == inherited
+        assert prepared[name].chunks == ds[name].chunks
+    xr.testing.assert_identical(prepared, ds)
+
+
+def _write_regions(writer, values):
+    start = 0
+    for size in values.chunks[values.get_axis_num("time")]:
+        end = start + size
+        writer.write(start, end, values.isel(time=slice(start, end)).compute())
+        start = end
+    return writer.finalise()
+
+
+@pytest.mark.filterwarnings("error:invalid value encountered in cast:RuntimeWarning")
+@pytest.mark.parametrize("route", ["stage", "regions"])
+def test_packed_time_round_trips_with_missing_timestamps(tmp_path, route, packed_time_encoding):
+    times = _second_precision_times()
+    times[-1] = np.datetime64("NaT")
+    source = xr.DataArray(np.arange(times.size, dtype=np.int32), dims="time", coords={"time": times}, name="ID_field").chunk(
+        {"time": 2}
+    )
+    source.time.encoding = packed_time_encoding.copy()
+    if route == "stage":
+        reopened = Materialiser("streaming", tmp_path).stage(source, "field", preserve_chunks=True)
+    else:
+        writer = ObjectIDRegionWriter(source, tmp_path / "regions.zarr", "time")
+        reopened = _write_regions(writer, source)
+
+    xr.testing.assert_identical(reopened.compute(), source.compute())
+    assert reopened.time.dtype == times.dtype
+    np.testing.assert_array_equal(reopened.time.values, times)
+    assert reopened.chunks == source.chunks
+    assert source.time.encoding == packed_time_encoding
+
+
+@pytest.mark.parametrize("time_chunks", [(2, 2, 1), (2, 1, 2)], ids=["uniform", "ragged"])
+def test_region_writer_streams_lazy_auxiliary_coordinates(tmp_path, time_chunks):
+    times = _second_precision_times()[:5]
+    shape = (5, 3)
+    stamps = np.datetime64("2001-01-01T00:00:00.001", "ms") + np.arange(np.prod(shape)).reshape(shape)
+    stamps[2, 1] = np.datetime64("NaT")
+    chunk_reads = []
+
+    def record_read(block):
+        chunk_reads.append(block.shape)
+        return block
+
+    lazy_stamps = da.from_array(stamps, chunks=(time_chunks, 3)).map_blocks(
+        record_read, dtype=stamps.dtype, meta=np.empty((0, 0), dtype=stamps.dtype)
+    )
+    source = xr.DataArray(
+        da.from_array(np.arange(np.prod(shape), dtype=np.int32).reshape(shape), chunks=(2, 3)),
+        name="ID_field",
+        dims=("time", "x"),
+        coords={"time": times, "eager_stamp": ("time", times), "sensor_stamp": (("time", "x"), lazy_stamps)},
+    )
+    source.encoding["coordinates"] = "sensor_stamp"
+    inherited = {"_FillValue": np.nan, "dtype": np.float32}
+    source.sensor_stamp.encoding = inherited.copy()
+    writer = ObjectIDRegionWriter(source, tmp_path / "regions.zarr", "time")
+
+    def reject_full_array(key, result, *_):
+        assert not (isinstance(result, np.ndarray) and result.shape == shape), key
+
+    with dask.config.set(scheduler="synchronous"), Callback(posttask=reject_full_array):
+        writer._initialise()
+    assert sorted(chunk_reads) == sorted((size, shape[1]) for size in time_chunks)
+    assert source.sensor_stamp.encoding == inherited
+    assert source.encoding["coordinates"] == "sensor_stamp"
+
+    reopened = _write_regions(writer, source)
+    assert reopened.sensor_stamp.chunks == reopened.chunks == source.chunks
+    assert reopened.sensor_stamp.dtype == stamps.dtype
+    np.testing.assert_array_equal(reopened.sensor_stamp.values, stamps)
+    xr.testing.assert_identical(reopened.compute(), source.compute())
+
+
+@pytest.mark.parametrize("mode", ["persist", "streaming"])
+def test_a_finer_auxiliary_datetime_coordinate_keeps_its_values(tmp_path, mode):
+    """Only what the tracker derives from the time axis takes its precision; a user's own coordinate stays as it came."""
+    from tests.track.volumetric.synthetic import make_inputs, scenarios
+
+    binary, meta = scenarios()["one_merge"]
+    extremes, wet, bounds, areas = make_inputs(binary, **meta["make_inputs"])
+    extremes = extremes.assign_coords(time=extremes.time.values.astype("datetime64[us]"))
+    stamps = np.datetime64("1999-01-01T00:00:00.123456789", "ns") + np.arange(extremes.sizes["time"]).astype("timedelta64[D]")
+    extremes = extremes.assign_coords(sensor_timestamp=("time", stamps))
+
+    events = marEx.tracker(
+        extremes,
+        wet,
+        layer_bounds=bounds,
+        cell_areas=areas,
+        R_fill=0,
+        T_fill=0,
+        dimensions={"time": "time", "z": "depth", "y": "lat", "x": "lon"},
+        regional_mode=True,
+        coordinate_units="degrees",
+        volume_filter_absolute=1.0,
+        quiet=True,
+        compute_mode=mode,
+        temp_dir=str(tmp_path),
+    ).run()
+
+    np.testing.assert_array_equal(events.sensor_timestamp.values, stamps)
+    assert events.sensor_timestamp.dtype == stamps.dtype
+    assert events.time.dtype == extremes.time.dtype
+    marEx.clear_staging(events)
+
+
+def _coordinate_inputs(time_type):
+    from .volumetric.synthetic import make_inputs, scenarios
+
+    binary, meta = scenarios()["one_merge"]
+    extremes, wet, bounds, areas = make_inputs(binary, **{**meta["make_inputs"], "time_chunk": 2})
+    steps = np.arange(extremes.sizes["time"])
+    if time_type in ("s", "ms", "ns"):
+        start = {"s": "2500-01-01T00:00:01", "ms": "2001-02-27T00:00:00.123", "ns": "2001-02-27T00:00:00.123456789"}
+        axis = np.datetime64(start[time_type], time_type) + steps.astype("timedelta64[D]")
+    else:
+        axis = xr.date_range("2001-02-27", periods=steps.size, calendar=time_type, use_cftime=True)
+    stamp_type = {"s": "ms", "ms": "ns", "ns": "s"}.get(time_type, "ns")
+    stamps = np.datetime64("1999-02-01T00:00:00.123456789", stamp_type) + steps.astype("timedelta64[D]")
+    gregorian = xr.date_range("2001-03-27", periods=steps.size, calendar="gregorian", use_cftime=True)
+    extremes = extremes.assign_coords(
+        time=axis,
+        quality=("time", steps + 1),
+        sensor_depth=("time", steps + 11.5),
+        sensor_timestamp=("time", stamps),
+        gregorian_timestamp=("time", gregorian.values),
+    ).chunk({"time": 2})
+    return extremes, wet, bounds, areas
+
+
+def _track_coordinates(extremes, wet, tmp_path, mode, **kwargs):
+    return marEx.tracker(
+        extremes,
+        wet,
+        temp_dir=str(tmp_path),
+        compute_mode=mode,
+        R_fill=0,
+        T_fill=0,
+        regional_mode=True,
+        coordinate_units="degrees",
+        overlap_threshold=0.1,
+        quiet=True,
+        **kwargs,
+    )
+
+
+@pytest.mark.filterwarnings("error:invalid value encountered in cast:RuntimeWarning")
+def test_checkpoint_round_trips_packed_time(client, tmp_path, packed_time_encoding):
+    extremes, wet, _, _ = _coordinate_inputs("s")
+    times = _second_precision_times()
+    times[-1] = np.datetime64("NaT")
+    extremes = extremes.any("depth").assign_coords(time=times)
+    extremes.time.encoding = packed_time_encoding.copy()
+    wet = wet.any("depth")
+    kwargs = {"area_filter_absolute": 1, "allow_merging": True, "nn_partitioning": False}
+
+    def round_trip():
+        tracker = _track_coordinates(extremes, wet, tmp_path, "persist", **kwargs)
+        saved, _ = tracker.run_preprocess(checkpoint="save")
+        fresh = _track_coordinates(extremes, wet, tmp_path, "persist", **kwargs)
+        loaded, _ = fresh.run_preprocess(checkpoint="load")
+        return saved, loaded
+
+    saved, loaded = released(round_trip, "packed time checkpoint")
+
+    xr.testing.assert_identical(loaded.compute(), saved.compute())
+    for result in (saved, loaded):
+        assert result.time.dtype == times.dtype
+        np.testing.assert_array_equal(result.time.values, times)
+        assert result.chunks == extremes.chunks
+    assert extremes.time.encoding == packed_time_encoding
+
+
+def _assert_coordinate_types(events, merges, source):
+    for name in ("time", "quality", "sensor_depth", "sensor_timestamp", "gregorian_timestamp"):
+        actual = events[name]
+        expected = source[name]
+        assert actual.dtype == expected.dtype, name
+        actual_values, expected_values = actual.values, expected.values
+        assert type(actual_values[0]) is type(expected_values[0]), name
+        np.testing.assert_array_equal(actual_values, expected_values, err_msg=name)
+
+    time_values = source.time.values
+    for actual in (events.time_start, events.time_end, merges.merge_time):
+        assert actual.size > 0, actual.name
+        assert actual.dtype == source.time.dtype, actual.name
+        values = actual.values
+        assert type(values[0]) is type(time_values[0]), actual.name
+        assert np.isin(values, time_values).all(), actual.name
+
+
+@pytest.mark.parametrize("time_type", ["s", "ms", "ns", "gregorian", "proleptic_gregorian", "360_day"])
+@pytest.mark.parametrize("volumetric", [False, True], ids=["gridded", "volumetric"])
+def test_coordinate_types_and_values_match_across_storage_routes(client, tmp_path, time_type, volumetric):
+    extremes, wet, bounds, areas = _coordinate_inputs(time_type)
+    if volumetric:
+        kwargs = {
+            "dimensions": {"time": "time", "z": "depth", "y": "lat", "x": "lon"},
+            "layer_bounds": bounds,
+            "cell_areas": areas,
+            "volume_filter_absolute": 1.0,
+        }
+    else:
+        extremes = extremes.any("depth")
+        wet = wet.any("depth")
+        kwargs = {"area_filter_absolute": 1, "allow_merging": True, "nn_partitioning": False}
+    for name in ("quality", "sensor_depth", "sensor_timestamp", "gregorian_timestamp"):
+        assert extremes[name].chunks is not None
+
+    persist = _track_coordinates(extremes, wet, tmp_path / "persist", "persist", **kwargs).run(return_merges=True)
+    streaming = _track_coordinates(extremes, wet, tmp_path / "streaming", "streaming", **kwargs).run(return_merges=True)
+    try:
+        for events, merges in (persist, streaming):
+            _assert_coordinate_types(events, merges, extremes)
+        assert streaming[0].ID_field.chunks == persist[0].ID_field.chunks
+        _identical(streaming, persist, time_type)
+
+        path = tmp_path / "exported.zarr"
+        streaming[0].to_zarr(path)
+        time_coder = (
+            xr.coders.CFDatetimeCoder(use_cftime=True)
+            if extremes.time.dtype.kind == "O"
+            else xr.coders.CFDatetimeCoder(use_cftime=False, time_unit=time_type)
+        )
+        decoders = dict.fromkeys(("time", "time_start", "time_end"), time_coder)
+        decoders["sensor_timestamp"] = xr.coders.CFDatetimeCoder(time_unit=np.datetime_data(extremes.sensor_timestamp.dtype)[0])
+        decoders["gregorian_timestamp"] = xr.coders.CFDatetimeCoder(use_cftime=True)
+        with xr.open_zarr(path, decode_times=decoders) as saved:
+            for name in ("time", "quality", "sensor_depth", "sensor_timestamp", "gregorian_timestamp"):
+                np.testing.assert_array_equal(saved[name].values, extremes[name].values, err_msg=name)
+    finally:
+        marEx.clear_staging(streaming[0])
+
+
+@pytest.mark.parametrize("mode", ["persist", "streaming"])
+@pytest.mark.parametrize("time_type", ["ms", "gregorian"])
+def test_checkpoint_restores_datetime_coordinates_on_same_and_fresh_tracker(client, tmp_path, mode, time_type):
+    extremes, wet, _, _ = _coordinate_inputs(time_type)
+    extremes = extremes.any("depth")
+    wet = wet.any("depth")
+    kwargs = {"area_filter_absolute": 1, "allow_merging": True, "nn_partitioning": False}
+    tracker = _track_coordinates(extremes, wet, tmp_path, mode, **kwargs)
+    saved, _ = tracker.run_preprocess(checkpoint="save")
+    assert saved.time.dtype == extremes.time.dtype
+    assert tracker.data_bin is None
+
+    # The checkpoint must supply its own specification, even when the constructor's axis has a different type.
+    ns_times = np.datetime64("2001-02-27", "ns") + np.arange(extremes.sizes["time"]).astype("timedelta64[D]")
+    fresh = _track_coordinates(extremes.assign_coords(time=ns_times), wet, tmp_path, mode, **kwargs)
+    same_result = tracker.run(return_merges=True, checkpoint="load")
+    fresh_result = fresh.run(return_merges=True, checkpoint="load")
+    try:
+        for events, merges in (same_result, fresh_result):
+            _assert_coordinate_types(events, merges, extremes)
+        _identical(same_result, fresh_result, time_type)
+    finally:
+        if mode == "streaming":
+            marEx.clear_staging(same_result[0])
+            marEx.clear_staging(fresh_result[0])
+
+
+@pytest.mark.parametrize("volumetric", [False, True], ids=["gridded", "volumetric"])
+def test_streaming_preserves_relabeled_time_chunks_and_object_string_coords(client, tmp_path, volumetric):
+    extremes, wet, bounds, areas = _coordinate_inputs("ns")
+    steps = np.arange(extremes.sizes["time"])
+    tags = np.array([f"obs-{i}" for i in steps], dtype=object)
+    coarse_dates = np.datetime64("2001-02-27", "D") + steps.astype("timedelta64[D]")
+    extremes = extremes.assign_coords(tag=("time", tags), obs_day=("time", coarse_dates)).chunk({"time": 2})
+    if volumetric:
+        kwargs = {
+            "dimensions": {"time": "time", "z": "depth", "y": "lat", "x": "lon"},
+            "layer_bounds": bounds,
+            "cell_areas": areas,
+            "volume_filter_absolute": 1.0,
+        }
+    else:
+        extremes = extremes.any("depth")
+        wet = wet.any("depth")
+        kwargs = {"area_filter_absolute": 1, "allow_merging": True, "nn_partitioning": False}
+
+    def run():
+        p_ev, p_mg = _track_coordinates(extremes, wet, tmp_path / "p", "persist", **kwargs).run(return_merges=True)
+        persist = (p_ev.compute(), p_mg.compute())
+        del p_ev, p_mg
+        s_ev, s_mg = _track_coordinates(extremes, wet, tmp_path / "s", "streaming", **kwargs).run(return_merges=True)
+        staging_dir = s_ev.encoding["marex_staging_dir"]
+        try:
+            relabeled = zarr.open_group(f"{staging_dir}/relabeled_id_field.zarr", mode="r")["relabeled_id_field"]
+            chunk0 = relabeled.chunks[0]
+            stream = (s_ev.compute(), s_mg.compute())
+            del s_ev, s_mg
+            return persist, stream, chunk0
+        finally:
+            marEx.clear_staging(staging_dir)
+
+    persist, stream, chunk0 = released(run, "relabeled chunks and object coords")
+    assert chunk0 == 2
+    _identical(stream, persist, "object-and-coarse-coords")
+    np.testing.assert_array_equal(stream[0]["tag"].values, tags)
+    assert stream[0]["obs_day"].dtype == extremes["obs_day"].dtype
+    np.testing.assert_array_equal(stream[0]["obs_day"].values, extremes["obs_day"].values)

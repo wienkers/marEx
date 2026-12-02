@@ -126,9 +126,10 @@ marEx checks its arguments before any compute starts. The table lists the common
      - Even ``window_days`` on a daily time axis.
      - Use an odd number of days.
    * - ``window_spatial`` rejected
-     - ``window_spatial`` is only valid for a gridded input with ``seasonal_percentile`` and
-       ``method_percentile="approximate"``. It must be odd.
-     - Leave it unset, or change the combination.
+     - An explicit ``window_spatial`` must be a positive odd width on a structured grid
+       with ``seasonal_percentile``. Both percentile estimators accept it.
+     - Supply a valid width or leave it unset. On a structured grid the default is
+       ``5`` for ``"approximate"`` and ``None`` (single cell) for ``"exact"``.
    * - ``precision`` rejected
      - ``precision`` was given with ``method_percentile="exact"``, or it implies more than 65,000 bins
        on a derived range (a warning appears above 10,000). Any geometry whose bin edges realise more than 65,535
@@ -185,8 +186,8 @@ marEx checks its arguments before any compute starts. The table lists the common
      - The tracker stages to ``temp_dir``.
      - Pass a directory with enough free space. Budget about 14 bytes per cell-timestep.
    * - ``TrackingError`` about extra dimensions
-     - The tracker and the plotting accessor are 2-D only.
-     - Select one level, for example ``da.isel(depth=0)``, or loop over levels.
+     - A depth dimension was not declared, or the field has a dimension beyond time, depth and horizontal space.
+     - To track volumes, declare depth with ``dimensions={..., "z": "depth"}`` (see :ref:`tracking-in-4d`). Otherwise select one level, for example ``da.isel(depth=0)``, or loop over levels. The ``plotX`` accessor takes one level at a time.
    * - ``TrackingError`` on a second ``run()``
      - A tracker instance is single use.
      - Construct a new tracker.

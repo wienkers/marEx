@@ -50,6 +50,7 @@ from marEx.exceptions import TrackingError
 from marEx.track import merge_split
 from marEx.track import overlap as _overlap
 from marEx.track.merge_split import _area_sum, _overlap_fraction
+from marEx.track.objects import ObjectPropsStore, calculate_object_properties
 from marEx.track.partitioning import partition_centroid_unstructured, partition_nn_unstructured_optimised
 from marEx.track.region_writer import ObjectIDRegionWriter
 from marEx.track.tracker import tracker as _Tracker
@@ -58,6 +59,7 @@ from .conftest import (
     CHAIN_KWARGS,
     UNSTRUCTURED_KWARGS,
     UNSTRUCTURED_MERGING_KWARGS,
+    _chain_inputs,
     _track,
     _track_chain,
     assert_no_failures,
@@ -65,6 +67,7 @@ from .conftest import (
     on_client,
     open_unstructured,
     open_unstructured_merging,
+    released,
 )
 from .mre_mesh import (
     NT,
@@ -347,7 +350,7 @@ def test_kernel_record_width_guards(merge_kernel, monkeypatch, tmp_path):
     default_parents = merge_split.MAX_PARENTS
 
     monkeypatch.setattr(merge_split, "MAX_PARENTS", 2)
-    records, _, _, _, max_parents, _ = run(full_plus_reject, "a")
+    records, _, _, _, max_parents, _, _, _ = run(full_plus_reject, "a")
     assert records[0][2].tolist() == [1, 2]
     assert max_parents == 2
 
@@ -411,7 +414,7 @@ def test_merge_kernel_hand_computed_overlaps(merge_kernel, tmp_path):
 
     store = str(tmp_path / "accumulator.zarr")
     xr.DataArray(current[None, :], dims=("time", "ncells"), name="temp").to_zarr(store, mode="w")
-    records, forwarded, _, _, max_parents, wrote = merge_kernel(
+    records, forwarded, _, _, max_parents, wrote, _, _ = merge_kernel(
         current[None, :],
         previous,
         following,
@@ -951,6 +954,49 @@ def test_region_writer_roundtrip(tmp_path):
     assert_no_failures(failures)
 
 
+@pytest.mark.parametrize("time_type", ["s", "ms", "ns", "gregorian", "proleptic_gregorian", "360_day"])
+def test_region_writer_writes_lazy_coordinates_without_reading_template(tmp_path, time_type):
+    def unexpected_read():
+        raise AssertionError("the writer evaluated the template ID field")
+
+    source = _field(n_time=7, chunk=3).compute()
+    steps = np.arange(source.sizes["time"])
+    if time_type in ("s", "ms", "ns"):
+        start = {"s": "2500-01-01T00:00:01", "ms": "2001-01-01T00:00:00.123", "ns": "2001-01-01T00:00:00.123456789"}
+        times = np.datetime64(start[time_type], time_type) + steps.astype("timedelta64[D]")
+        auxiliary = times + np.timedelta64(2, time_type)
+        coder = xr.coders.CFDatetimeCoder(use_cftime=False, time_unit=time_type)
+    else:
+        times = xr.date_range("2001-02-27", periods=steps.size, calendar=time_type, use_cftime=True)
+        auxiliary = xr.date_range("2001-03-27", periods=steps.size, calendar=time_type, use_cftime=True).values
+        coder = xr.coders.CFDatetimeCoder(use_cftime=True)
+
+    source = source.assign_coords(
+        time=times,
+        quality=("time", steps + 1),
+        sensor_depth=("time", steps + 11.5),
+        sensor_timestamp=("time", auxiliary),
+    )
+    chunked = source.chunk({"time": 3})
+    forbidden = dsa.from_delayed(dask.delayed(unexpected_read)(), shape=source.shape, dtype=source.dtype)
+    template = chunked.copy(data=forbidden.rechunk(chunked.chunks))
+    store = tmp_path / "regions.zarr"
+    writer = ObjectIDRegionWriter(template, store, "time")
+    for start, end in [(0, 3), (3, 6), (6, 7)]:
+        writer.write(start, end, source.isel(time=slice(start, end)))
+
+    result = writer.finalise()
+    assert result.chunks == chunked.chunks
+    independently_opened = xr.open_zarr(store, consolidated=False, decode_times={"time": coder, "sensor_timestamp": coder})[
+        source.name
+    ]
+    for reopened in (result, independently_opened):
+        xr.testing.assert_identical(reopened.compute(), source)
+        for name, coord in source.coords.items():
+            assert reopened[name].dtype == coord.dtype
+            assert type(reopened[name].values[0]) is type(coord.values[0])
+
+
 def test_region_writer_rejects_bad_coverage(tmp_path):
     """Finalising raises when no region was written, when a region is missing (a gap would silently leave
     zarr fill values), and when regions overlap."""
@@ -972,3 +1018,310 @@ def test_region_writer_rejects_bad_coverage(tmp_path):
 
         check(failures, case, rejected)
     assert_no_failures(failures)
+
+
+def test_unstructured_consolidation_reports_its_renames():
+    """Parent 1 overlaps children 2 and 3; 3 is renamed onto 2 and the pair is handed back."""
+    prev = np.array([1, 1, 1, 1, 0, 0], dtype=np.int32)
+    cur = np.array([2, 2, 3, 3, 0, 0], dtype=np.int32)
+    renames = []
+    merge_split._consolidate_slice(prev, cur, np.ones(6, dtype=np.float32), 0.5, renames)
+    assert renames == [(3, 2)]
+    np.testing.assert_array_equal(cur, [2, 2, 2, 2, 0, 0])
+
+
+def test_unstructured_loop_hands_its_renames_to_the_clusterer(client, tmp_path, monkeypatch):
+    """One object separates into two: the loop renames one child onto the other, and the clusterer receives that pair."""
+    seen = []
+    real = merge_split._add_event_ids
+
+    def spy(merge_events, id_to_event):
+        seen.append((merge_events["_renamed_from"].values.copy(), merge_events["_renamed_to"].values.copy()))
+        real(merge_events, id_to_event)
+
+    monkeypatch.setattr(merge_split, "_add_event_ids", spy)
+    rows = [[1] * 9, [1, 1, 1, 0, 0, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0, 1, 1, 1]]
+    _, objects, _ = _track_chain(tmp_path, serial=False, rows=rows)
+    assert len(seen) == 1
+    renamed, kept = seen[0]
+    assert renamed.size > 0
+    final_ids = np.unique(np.asarray(objects))
+    assert not np.isin(renamed, final_ids).any()
+    assert np.isin(kept, final_ids).all()
+
+
+# --------------------------------------------------------------------------------------
+# Split records
+# --------------------------------------------------------------------------------------
+
+
+def _chain_neighbours(n):
+    """``(3, n)`` neighbour table of a chain of ``n`` cells, -1 where absent."""
+    cells = np.arange(n, dtype=np.int32)
+    left, right = cells - 1, np.where(cells == n - 1, -1, cells + 1)
+    return np.stack([left, right, np.full(n, -1, dtype=np.int32)])
+
+
+@pytest.mark.parametrize(
+    "prev, cur, expected",
+    [
+        pytest.param([1] * 8, [2, 2, 2, 2, 3, 3, 3, 3], [], id="adjacent_pieces_of_a_partition"),
+        pytest.param([1, 1, 1, 0, 0, 0, 1, 1, 1], [2, 2, 2, 0, 0, 0, 3, 3, 3], [], id="parent_holding_two_pieces"),
+        pytest.param([1, 1, 1, 1, 1, 0, 0, 0, 1, 1], [2, 2, 0, 3, 3, 0, 0, 0, 4, 4], [(1, [2, 3, 4])], id="one_piece_separates"),
+        pytest.param(
+            [6, 6, 6, 5, 5, 5, 5, 5, 5, 5], [1, 0, 2, 2, 0, 0, 0, 3, 3, 3], [(5, [2, 3]), (6, [1, 2])], id="kept_id_renamed_later"
+        ),
+    ],
+)
+def test_unstructured_split_rule(prev, cur, expected):
+    prev, cur = np.array(prev, dtype=np.int32), np.array(cur, dtype=np.int32)
+    splits = []
+    area = np.ones(prev.size, dtype=np.float32)
+    merge_split._consolidate_slice(prev, cur, area, 0.5, None, _chain_neighbours(prev.size), splits)
+    assert splits == expected
+
+
+def test_no_unstructured_split_without_the_neighbours():
+    prev, cur = np.ones(5, dtype=np.int32), np.array([2, 0, 0, 0, 3], dtype=np.int32)
+    splits = []
+    merge_split._consolidate_slice(prev, cur, np.ones(5, dtype=np.float32), 0.5, None, None, splits)
+    assert splits == []
+
+
+def _gridded_separates(parent, child, wrap_x, active=None):
+    active = child if active is None else active
+    return _overlap.object_separates_gridded(parent, child, _overlap.water_pieces_gridded(active, wrap_x), wrap_x)
+
+
+def test_gridded_split_rule_uses_eight_connectivity_and_the_seam():
+    parent = np.ones((3, 6), dtype=bool)
+    diagonal = np.zeros((3, 6), dtype=bool)
+    diagonal[0, 1] = diagonal[1, 2] = True
+    assert not _gridded_separates(parent, diagonal, False)
+
+    across_seam = np.zeros((3, 6), dtype=bool)
+    across_seam[1, 0] = across_seam[1, 5] = True
+    assert _gridded_separates(parent, across_seam, False)
+    assert not _gridded_separates(parent, across_seam, True)
+
+    two_pieces = np.zeros((3, 6), dtype=bool)
+    two_pieces[0, 0] = two_pieces[0, 3] = True
+    assert _gridded_separates(parent, two_pieces, True)
+    held = two_pieces.copy()
+    parent_in_two = two_pieces.copy()
+    assert not _gridded_separates(parent_in_two, held, True)
+    assert not _gridded_separates(np.zeros((3, 6), dtype=bool), np.zeros((3, 6), dtype=bool), True)
+
+
+def test_gridded_pieces_joined_by_another_object_are_not_a_split():
+    """The other object's row lies outside the parent's and the child's bounding box."""
+    parent = np.zeros((3, 6), dtype=bool)
+    parent[0] = True
+    child = np.zeros((3, 6), dtype=bool)
+    child[0, 0] = child[0, 5] = True
+    active = child.copy()
+    active[1] = True
+    assert not _gridded_separates(parent, child, False, active)
+    assert _gridded_separates(parent, child, False)
+
+
+def test_gridded_box_does_not_wrap_a_parent_away_from_the_seam():
+    parent = np.zeros((1, 20), dtype=bool)
+    parent[0, [5, 6, 9, 10]] = True
+    assert not _gridded_separates(parent, parent, True)
+
+
+def test_consolidation_labels_gridded_water_once(monkeypatch):
+    """Two parents separate in one slice; the water is labelled from all active cells, once."""
+    ids = np.array([[[1, 1, 1, 1, 1, 0, 4, 4, 4, 4, 4]], [[2, 2, 0, 3, 3, 0, 5, 5, 0, 6, 6]]], dtype=np.int32)
+    coords = {"lat": [0.0], "lon": np.arange(11.0)}
+    prev, cur = (xr.DataArray(ids[t], dims=("lat", "lon"), coords=coords) for t in range(2))
+    calls = []
+    water_pieces = _overlap.water_pieces_gridded
+    monkeypatch.setattr(
+        _overlap, "water_pieces_gridded", lambda active, wrap_x: calls.append(active.sum()) or water_pieces(active, wrap_x)
+    )
+    cell_area = xr.ones_like(cur, dtype=np.float64)
+    kwargs = dict(
+        unstructured_grid=False,
+        lat=cur.lat,
+        lon=cur.lon,
+        cell_area=cell_area,
+        timedim="time",
+        regional_mode=True,
+        ydim="lat",
+        xdim="lon",
+    )
+    props = [calculate_object_properties(field, properties=["area", "centroid"], **kwargs) for field in (prev, cur)]
+    store = ObjectPropsStore.from_dataset(xr.concat(props, dim="ID"))
+    splits = []
+    _overlap.consolidate_object_ids(
+        prev, cur, store, 7, False, cell_area, 0.5, cur.lat, cur.lon, "time", True, "lat", "lon", splits=splits
+    )
+    assert [(t, p) for t, p, _ in splits] == [(7, 1), (7, 4)]
+    assert calls == [8]
+
+
+def _consolidate_row(prev_row, cur_row, regional, threshold=0.5):
+    """``consolidate_object_ids`` on one row of cells, returning its split records."""
+    ids = np.array([[prev_row], [cur_row]], dtype=np.int32)
+    coords = {"lat": [0.0], "lon": np.arange(float(len(prev_row)))}
+    prev, cur = (xr.DataArray(ids[t], dims=("lat", "lon"), coords=coords) for t in range(2))
+    cell_area = xr.ones_like(cur, dtype=np.float64)
+    kwargs = dict(
+        unstructured_grid=False,
+        lat=cur.lat,
+        lon=cur.lon,
+        cell_area=cell_area,
+        timedim="time",
+        regional_mode=regional,
+        ydim="lat",
+        xdim="lon",
+    )
+    props = [calculate_object_properties(field, properties=["area", "centroid"], **kwargs) for field in (prev, cur)]
+    store = ObjectPropsStore.from_dataset(xr.concat(props, dim="ID"))
+    splits = []
+    _overlap.consolidate_object_ids(
+        prev, cur, store, 7, False, cell_area, threshold, cur.lat, cur.lon, "time", regional, "lat", "lon", splits=splits
+    )
+    return splits
+
+
+WATER_ACROSS_SEAM = ([1] * 20, [2] * 9 + [0] + [3] * 10)
+PARENT_ACROSS_SEAM = ([1, 1, 1] + [0] * 15 + [1, 1], [0, 2, 2] + [0] * 15 + [3, 3])
+
+
+@pytest.mark.parametrize(
+    "rows, regional, expected",
+    [
+        (WATER_ACROSS_SEAM, False, []),
+        (WATER_ACROSS_SEAM, True, [(7, 1, [2, 3])]),
+        (PARENT_ACROSS_SEAM, False, [(7, 1, [2, 3])]),
+        (PARENT_ACROSS_SEAM, True, []),
+    ],
+    ids=["water-wrapped", "water-regional", "parent-wrapped", "parent-regional"],
+)
+def test_consolidation_applies_the_seam_to_water_and_parent(rows, regional, expected):
+    """A global grid joins both the water and the parent across the seam; a regional grid joins neither."""
+    assert _consolidate_row(*rows, regional) == expected
+
+
+def test_gridded_parent_piece_uses_eight_connectivity():
+    """The parent's two runs touch only at a corner, and each child cell lies under a different run."""
+    parent = np.zeros((2, 6), dtype=bool)
+    parent[0, [0, 1]] = parent[1, [2, 3]] = True
+    child = np.zeros((2, 6), dtype=bool)
+    child[0, 0] = child[1, 3] = True
+    assert _gridded_separates(parent, child, False)
+
+
+def test_consolidation_follows_a_kept_id_renamed_through_two_later_parents():
+    """Parent 1 keeps child 4, parent 2 renames 4 onto 5, parent 3 renames 5 onto 6: the test of parent 1 must reach 6."""
+    prev = [3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1]
+    cur = [4, 4, 4, 0, 5, 5, 5, 0, 6, 6, 6, 0, 7, 7, 7]
+    assert _consolidate_row(prev, cur, True, threshold=0.25) == [(7, 1, [6, 7]), (7, 2, [5, 6]), (7, 3, [4, 5])]
+
+
+def test_consolidation_follows_a_kept_id_renamed_by_a_later_parent():
+    """Parent 1 keeps child 4, then parent 2 renames 4 onto 3; the test of parent 1 must look at 3."""
+    prev = [2, 2, 2, 2, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1]
+    cur = [4, 4, 4, 3, 4, 4, 4, 4, 5, 5, 5, 0, 5, 5, 5, 5]
+    assert _consolidate_row(prev, cur, True, threshold=0.25) == [(7, 1, [4, 5])]
+
+
+def _bridged_mesh():
+    """A chain of seven cells, with cells 7, 8, 9 forming a path from cell 1 to cell 5 around it."""
+    edges = [(i, i + 1) for i in range(6)] + [(1, 7), (7, 8), (8, 9), (9, 5)]
+    table = [[] for _ in range(10)]
+    for a, b in edges:
+        table[a].append(b)
+        table[b].append(a)
+    return np.array([row + [-1] * (3 - len(row)) for row in table], dtype=np.int32).T
+
+
+def test_unstructured_pieces_joined_by_another_object_are_not_a_split():
+    prev = np.array([1] * 7 + [0] * 3, dtype=np.int32)
+    area = np.ones(10, dtype=np.float32)
+    bridged = np.array([2, 2, 0, 0, 0, 3, 3, 7, 7, 7], dtype=np.int32)
+    splits = []
+    merge_split._consolidate_slice(prev, bridged, area, 0.5, None, _bridged_mesh(), splits)
+    assert splits == []
+    open_water = np.array([2, 2, 0, 0, 0, 3, 3, 0, 0, 0], dtype=np.int32)
+    merge_split._consolidate_slice(prev, open_water, area, 0.5, None, _bridged_mesh(), splits)
+    assert splits == [(1, [2, 3])]
+
+
+def test_unstructured_water_is_labelled_once_per_slice(monkeypatch):
+    prev = np.array([1, 1, 1, 0, 4, 4, 4], dtype=np.int32)
+    cur = np.array([2, 0, 3, 0, 5, 0, 6], dtype=np.int32)
+    calls = []
+    pieces = _overlap._cell_pieces
+    monkeypatch.setattr(_overlap, "_cell_pieces", lambda cells, nb: calls.append(cells.size) or pieces(cells, nb))
+    splits = []
+    merge_split._consolidate_slice(prev, cur, np.ones(7, dtype=np.float32), 0.5, None, _chain_neighbours(7), splits)
+    assert [p for p, _ in splits] == [1, 4]
+    assert calls.count(4) == 1  # the four active cells; each parent's three cells are labelled apart
+
+
+def _chain_merges(temp_dir, serial, rows, time_chunk=None):
+    da, mask, nb, area = _chain_inputs(rows)
+    if time_chunk is not None:
+        da = da.chunk({"time": time_chunk})
+
+    def run():
+        tracker = marEx.tracker(da, mask, temp_dir=str(temp_dir), neighbours=nb, cell_areas=area, **CHAIN_KWARGS)
+        if serial:
+            tracker.split_and_merge_objects_parallel = tracker.split_and_merge_objects
+        events, merges = tracker.run(return_merges=True)
+        return events.compute(), merges.compute()
+
+    return released(run, "the tracker run")
+
+
+@pytest.mark.parametrize("serial", [False, True], ids=["parallel", "serial"])
+def test_a_split_that_persists_is_recorded_once(client, tmp_path, serial):
+    rows = [[1] * 9, [1, 1, 1, 0, 0, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0, 1, 1, 1], [1, 1, 1, 0, 0, 0, 1, 1, 1]]
+    events, merges = _chain_merges(tmp_path, serial, rows)
+    assert merges.sizes["split_ID"] == 1
+    np.testing.assert_array_equal(merges["split_time"].values, events["time"].values[[1]])
+    np.testing.assert_array_equal(merges["n_split_children"].values, [2])
+    np.testing.assert_array_equal(merges["split_event_IDs"].values, [1])
+    assert merges["split_parent_IDs"].dtype == np.int32 and merges["split_child_IDs"].dtype == np.int32
+    assert events.attrs["total_splits"] == 1
+    assert "_renamed_from" not in merges
+
+
+@pytest.mark.parametrize("serial", [False, True], ids=["parallel", "serial"])
+def test_two_events_that_merge_and_separate_are_not_a_split(client, tmp_path, serial):
+    rows = [[1, 1, 1, 0, 0, 0, 1, 1, 1], [1] * 9, [1, 1, 1, 0, 0, 0, 1, 1, 1]]
+    events, merges = _chain_merges(tmp_path, serial, rows)
+    assert merges.sizes["merge_ID"] > 0
+    assert merges.sizes["split_ID"] == 0
+    assert merges["split_time"].dtype == events["time"].dtype
+    assert events.attrs["total_splits"] == 0
+
+
+def test_a_minted_parent_id_in_a_split_row_resolves_to_its_event(client, tmp_path):
+    """A parent minted by a merge is renumbered in the split row, and the row names the event that holds it."""
+    rows = [
+        [1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        [1] * 16,
+        [1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1],
+        [1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1],
+    ]
+    _, merges = _chain_merges(tmp_path, False, rows)
+    assert merges.sizes["split_ID"] == 1
+    assert int(merges["split_parent_IDs"].values[0]) in merges["child_IDs"].values, "the parent is the ID the merge minted"
+    assert (merges["split_event_IDs"].values > 0).all(), "the split row names an event"
+
+
+@pytest.mark.parametrize("time_chunk", [1, 2, 5])
+def test_split_records_survive_chunk_reruns(client, tmp_path, time_chunk):
+    """A merge at t1 changes the next chunk's boundary, so later chunks run again: their records replace the first run's."""
+    rows = [[1, 1, 1, 0, 0, 0, 1, 1, 1], [1] * 9, [1] * 9, [1, 0, 1, 1, 0, 0, 0, 1, 1], [1, 0, 1, 1, 0, 0, 0, 1, 1]]
+    _, reference = _chain_merges(tmp_path / "whole", False, rows)
+    _, merges = _chain_merges(tmp_path / f"chunk{time_chunk}", False, rows, time_chunk=time_chunk)
+    assert reference.sizes["split_ID"] == 1
+    assert (reference["split_event_IDs"].values > 0).all(), "the split row must resolve to an event"
+    for name in ("split_time", "split_parent_IDs", "split_child_IDs", "n_split_children", "split_event_IDs"):
+        np.testing.assert_array_equal(merges[name].values, reference[name].values, err_msg=name)

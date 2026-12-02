@@ -2,6 +2,12 @@
 What's New
 ==============
 
+Unreleased
+==========
+
+* **4-D spatiotemporal event tracking.** Declare depth as ``dimensions["z"]`` and the tracker follows events through ``(time, depth, lat, lon)`` on lat/lon grids, with volumes in m\ :sup:`3`. See :ref:`tracking-in-4d` and the :doc:`GLORYS12 notebooks <tutorials/4d>`.
+* **Merge log in event IDs.** The merge dataset gains ``parent_event_IDs`` and ``child_event_IDs``, so each merge row lists the events involved. The merge dataset also records splits, which :func:`marEx.plotX.plot_event_summary` marks.
+
 What's New in 5.0
 =================
 
@@ -102,7 +108,9 @@ Output Attributes and Variables
    * - attrs ``window_year_baseline``, ``smooth_days_baseline``, ``std_normalise``, ``window_days_hobday``
      - ``window_years``, ``smooth_days``, ``standardise``, ``window_days``
    * - attr ``window_spatial_hobday``
-     - ``window_spatial`` (the effective value, omitted on the exact path)
+     - ``window_spatial`` records an explicit odd width for either seasonal estimator
+       on a structured grid, or the approximate default of ``5``. Exact defaults to
+       ``None`` (single cell) and omits the attribute in that case.
    * - (none)
      - attr ``tail``. The streaming staging directory is on ``ds.encoding["marex_staging_dir"]``, not in attrs.
    * - boolean and ``None`` attrs

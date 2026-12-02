@@ -25,17 +25,22 @@ write every chunk immediately -- the retained chunk is still needed as the next 
 
 Coordinates
 -----------
-:meth:`_initialise` writes every coordinate once, eagerly. Region writes then carry
-**none** -- :meth:`write` drops them -- because zarr rejects a region whose coordinate
-extents do not match the store's. A region therefore never re-writes even its own slice
-of the time coordinate. This is deliberate, not an oversight.
+:meth:`_initialise` writes coordinates once. Eager coordinates are written with the
+schema and chunked coordinates are streamed separately. :meth:`write` drops coordinates
+from each region because zarr rejects mismatched coordinate extents.
 """
 
 from pathlib import Path
 from typing import List, Tuple, Union
 
+import dask.array as da
 import xarray as xr
 
+from ..core.compute_mode import (
+    datetime_coordinate_dtypes,
+    open_zarr_with_coordinate_dtypes,
+    prepare_zarr_datetime_coords,
+)
 from ..core.encoding import write_zarr
 from ..logging_config import get_logger
 
@@ -69,12 +74,33 @@ class ObjectIDRegionWriter:
 
     def _initialise(self) -> None:
         """Write schema and coordinates, but no field data."""
-        ds = self._template.to_dataset(name=self.name)
+        template = self._template
+        dummy = da.empty(template.shape, chunks=template.chunks or template.shape, dtype=template.dtype)
+        ds = prepare_zarr_datetime_coords(template.copy(deep=False, data=dummy).to_dataset(name=self.name))
+        lazy_coords = [name for name, coord in ds.coords.items() if coord.chunks is not None]
+        schema = ds.drop_vars(lazy_coords)
+        if lazy_coords:
+            # Infer the field's coordinate references from the schema. The lazy
+            # append replaces group attributes, including global coordinate references.
+            schema[self.name].attrs.pop("coordinates", None)
+            schema[self.name].encoding.pop("coordinates", None)
 
-        # write_zarr drops the stale `chunks` and codec encoding carried in from an upstream
-        # open_zarr. compute=False writes metadata and eager (numpy) coordinates, leaving the
-        # dask-backed field unwritten. Every element is then supplied by write().
-        write_zarr(ds, self.path, mode="w", compute=False, consolidated=False)
+        # With compute=False, Zarr writes the eager coordinates but only creates the
+        # schema for the dummy field. Every ID value is supplied by write().
+        write_zarr(schema, self.path, mode="w", compute=False, consolidated=False)
+        if lazy_coords:
+            coords = ds.coords.to_dataset().drop_vars(set(ds.coords) - set(lazy_coords))
+            for name in lazy_coords:
+                coord = coords[name].variable
+                # Zarr allows a shorter final chunk. Retile any irregular axes.
+                widths = {
+                    dim: max(sizes)
+                    for dim, sizes in zip(coord.dims, coord.chunks)
+                    if len(set(sizes[:-1])) > 1 or sizes[-1] > sizes[0]
+                }
+                if widths:
+                    coords[name] = coord.chunk(widths)
+            write_zarr(coords, self.path, mode="a", consolidated=False)
         self._initialised = True
         logger.debug(f"Initialised ID-field region store at {self.path}")
 
@@ -135,7 +161,8 @@ class ObjectIDRegionWriter:
                 f"[0, {self._n_time}) along {self.timedim}. Written regions: {sorted(self._regions)}"
             )
 
-        reopened = xr.open_zarr(self.path, consolidated=False, chunks={})[self.name]
+        dtypes = datetime_coordinate_dtypes(self._template)
+        reopened = open_zarr_with_coordinate_dtypes(self.path, dtypes, consolidated=False, chunks={})[self.name]
 
         # Drop round-tripped encoding so a later save by the caller does not conflict.
         for coord in reopened.coords:

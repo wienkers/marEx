@@ -17,11 +17,11 @@ import xarray as xr
 from dask import persist
 
 from ..core import dimensions as core_dimensions
-from ..core.dimensions import canonical_time_chunks, spatial_dims, tile_spatial_chunks
+from ..core.dimensions import spatial_dims, tile_spatial_chunks
 from ..core.encoding import clear_store_encoding
 from ..core.numerics import rolling_numerics
 from ..core.time_axis import SeasonalCycle, resolve_cycle
-from ..core.validation import _infer_dims_coords
+from ..core.validation import _infer_dims_coords, unmask_dataarray
 from ..exceptions import ConfigurationError
 from ..logging_config import get_logger
 
@@ -62,8 +62,51 @@ def last_day_pool(time_coord: xr.DataArray, cycle: SeasonalCycle, read_coord: Op
 
 
 def _gather_slots(block: np.ndarray, flat_index: np.ndarray) -> np.ndarray:
-    """Read one value per time step from a block whose last two axes are (target_year, cycle)."""
-    return block.reshape(block.shape[:-2] + (-1,))[..., flat_index]
+    """Read one value per time step from the trailing group axis of a tile."""
+    return block[..., flat_index]
+
+
+def _group_contributions(
+    positions: np.ndarray, slots: np.ndarray, years: np.ndarray, target_offsets: dict
+) -> tuple[np.ndarray, np.ndarray]:
+    """Expand samples in input order, then in ascending target year within each sample."""
+    time_indices, keys = [], []
+    for position, slot in zip(positions.tolist(), slots.tolist()):
+        if slot < 0:
+            continue
+        targets = target_offsets[years[position]]
+        time_indices.extend([position] * targets.size)
+        keys.extend((targets + slot).tolist())
+    return np.asarray(time_indices, dtype=np.int32), np.asarray(keys, dtype=np.int64)
+
+
+def _reduce_occupied(data: xr.DataArray, dim: str, keys: np.ndarray, occupied: np.ndarray, method: Optional[str]) -> xr.DataArray:
+    """Reduce compact group codes without changing the order or chunks of the samples."""
+    return flox.xarray.xarray_reduce(
+        data,
+        xr.DataArray(np.searchsorted(occupied, keys), dims=[dim], name="target_year"),
+        dim=dim,
+        func="nanmean",
+        expected_groups=(pd.RangeIndex(occupied.size),),
+        isbin=False,
+        method=method,
+        dtype=np.float32,
+        fill_value=np.nan,
+    )
+
+
+def _slot_positions(keys: np.ndarray, targets: np.ndarray, offset: int, missing: int) -> np.ndarray:
+    """Find target keys in a sorted table; absent keys read the shared NaN row."""
+    if not keys.size:
+        return np.full(targets.shape, missing, dtype=np.intp)
+    positions = np.searchsorted(keys, targets)
+    found = (positions < keys.size) & (keys[np.minimum(positions, keys.size - 1)] == targets)
+    return np.where(found, positions + offset, missing)
+
+
+def _restore_chunks(data: xr.DataArray, timedim: str, chunks: dict) -> xr.DataArray:
+    """Split time into caller blocks before joining the spatial tiles."""
+    return data.chunk({timedim: chunks[timedim]}).chunk({dim: size for dim, size in chunks.items() if dim != timedim})
 
 
 def rolling_climatology(
@@ -143,7 +186,7 @@ def rolling_climatology(
     >>> fixed_clim = sst.groupby(sst.time.dt.dayofyear).mean()
     >>>
     >>> # Rolling climatology (adaptive approach)
-    >>> rolling_clim = marEx.anomaly.rolling_climatology(sst)
+    >>> rolling_clim = marEx.anomaly.rolling_climatology(sst).assign_coords(time=sst.time)
     >>>
     >>> # Rolling climatology adapts to climate change
     >>> clim_2000 = rolling_clim.sel(time='2000').mean()
@@ -159,200 +202,119 @@ def rolling_climatology(
     """
     # Infer and validate dimensions and coordinates
     dimensions, coordinates = _infer_dims_coords(da, dimensions, coordinates)
+    da = unmask_dataarray(da)
     timedim = dimensions["time"]
     time_coord = coordinates["time"]
     cycle = resolve_cycle(da, time_coord, cycle)
-    cycle_dim = cycle.index_name
     original_chunk_dict = dict(zip(da.dims, da.chunks))
 
     # Add temporal coordinates
     years = da[time_coord].dt.year
     doys = cycle.index_of(da[time_coord])
-    da = da.assign_coords({"year": years, cycle_dim: doys})
+    da = da.assign_coords({"year": years, cycle.index_name: doys})
 
     # Get temporal bounds
     years, doys = persist(years, doys)
     year_vals = years.values
     doy_vals = doys.values
     unique_years = np.unique(year_vals)
-    min_year = int(unique_years.min().item())
+    cycle_index = pd.Index(cycle.labels)
+    n_cycle = len(cycle_index)
+    doy_pos = cycle_index.get_indexer(doy_vals)
 
-    # Create long-form grouping variables
-    # For each time point, determine which target years it contributes to
-    contributing_time_indices = []
-    contributing_target_years = []
-    contributing_cycle_indices = []
+    # A sample from year Y contributes to observed targets in (Y, Y + window_years]
+    # after the initial warm-up. Encode each target year as the start of its cycle.
+    eligible_years = unique_years[unique_years >= int(unique_years.min()) + window_years]
+    target_offsets = {
+        year: eligible_years[(eligible_years > year) & (eligible_years <= int(year) + window_years)].astype(np.int64) * n_cycle
+        for year in unique_years
+    }
+    time_indices, keys = _group_contributions(np.arange(year_vals.size), doy_pos, year_vals, target_offsets)
 
-    for t_idx, (year_val, doy_val) in enumerate(zip(year_vals, doy_vals)):
-        # Convert numpy scalars to Python ints to avoid dtype issues
-        year_val = int(year_val)
-        doy_val = int(doy_val)
+    pool_time = pool_keys = np.empty(0, dtype=np.int64)
+    pool = last_day_pool(da[time_coord], cycle)
+    if pool is not None:
+        positions, slots, last_labels = pool
+        pool_time, pool_keys = _group_contributions(positions, cycle_index.get_indexer(slots), year_vals, target_offsets)
 
-        # Find target years this time point contributes to
-        # A time point from year Y contributes to target years where:
-        # target_year - window_years <= Y < target_year
-        # Which means: Y < target_year <= Y + window_years
-        candidate_targets = unique_years[(unique_years > year_val) & (unique_years <= year_val + window_years)]
+    if not time_indices.size and not pool_time.size:
+        # No eligible history. Keep the static coordinates and the usual output order and dtype.
+        template = da.drop_vars([name for name, coord in da.coords.items() if timedim in coord.dims])
+        result = xr.full_like(template.transpose(..., timedim), np.nan, dtype=np.float32).chunk(original_chunk_dict)
+        clear_store_encoding(result)
+        return result
 
-        # Only include target years that have sufficient history
-        valid_targets = candidate_targets[candidate_targets >= min_year + window_years]
+    # Expected groups with no observations make flox build a Dask setitem graph whose
+    # client cost is quadratic in the block count. Keep only occupied pairs and one
+    # shared NaN row for all missing pairs.
+    occupied = np.unique(keys)
+    pool_occupied = np.unique(pool_keys)
+    missing = occupied.size + pool_occupied.size
 
-        # Add entries for each valid target year
-        n_targets = len(valid_targets)
-        contributing_time_indices.extend([t_idx] * n_targets)
-        contributing_target_years.extend(valid_targets.tolist())
-        contributing_cycle_indices.extend([doy_val] * n_targets)
-
-    # Convert to numpy arrays with explicit dtypes
-    time_indices = np.array(contributing_time_indices, dtype=np.int32)
-    target_year_groups = np.array(contributing_target_years, dtype=np.int32)
-    cycle_groups = np.array(contributing_cycle_indices, dtype=np.int32)
-
-    # Bound the long-form expansion before building it.
-    #
-    # The `isel` below materialises roughly `window_years` times the input along time,
-    # and the flox reduction after it writes an `(n_years, cycle)` block per spatial
-    # cell, which `.chunk({"dayofyear": -1})` then forces whole. Neither side had a
-    # budget: on a field left spatially whole one task is the entire array (174 GB on
-    # the ICON mesh, where it thrashed rather than failing), and an extra dimension
-    # such as depth multiplies that directly.
-    #
-    # Tiling the spatial dims -- every one of them, so depth is tiled exactly like
-    # latitude -- bounds both sides. It is a pure rechunk of SPATIAL dims only: the
-    # reduction is independent per cell and each cell's reduced axis stays whole inside
-    # its tile, so flox's ordering along that axis is unchanged and the result is
-    # bit-identical (verified against both goldens and pinned by
-    # tests/test_climatology_tiling.py).
-    #
-    # The time axis is held whole in the same rechunk. Flox's grouped mean and the rolling mean
-    # before it accumulate block by block, so a time chunk boundary moves the result,
-    # and flox's task count scales with tiles x time chunks. `original_chunk_dict` was
-    # captured before this point, so the restore at the end returns the caller's own layout.
+    # Split spatial chunks before combining the time axis so Dask never forms an untiled
+    # whole-time block. Budget the input record, both expansions and the combined table.
     spatial_tile = tile_spatial_chunks(
         da,
         spatial_dims(da, dimensions),
-        input_elements_per_cell=len(time_indices),
-        output_elements_per_cell=len(unique_years) * cycle.length,
+        input_elements_per_cell=max(da.sizes[timedim], time_indices.size, pool_time.size),
+        output_elements_per_cell=missing + 1,
     )
-    da = da.chunk({timedim: -1, **spatial_tile})
+    da = da.chunk(spatial_tile).chunk({timedim: -1})
 
-    # Create long-form dataset by selecting the contributing time points
-    long_form_data = da.isel({timedim: time_indices})
-
-    # Create a new time dimension for the long-form data
     long_timedim = f"{timedim}_contrib"
-    long_form_data = long_form_data.rename({timedim: long_timedim})
+    targets = year_vals.astype(np.int64) * n_cycle + np.maximum(doy_pos, 0)
+    indices = np.full(targets.shape, missing, dtype=np.intp)
+    tables = []
+    if time_indices.size:
+        long_form_data = da.isel({timedim: time_indices}).rename({timedim: long_timedim})
+        # Name the main reduction method:
+        # flox's automatic choice searches for cohorts with a label-by-label containment matrix
+        # that grows with the square of the (target year, cycle) group count, client-side before
+        # any task runs (a 60-year daily record peaked near 9 GB against 2 GB with map-reduce).
+        # Whether flox then picks cohorts depends on how many blocks the long-form axis has, not
+        # on the record length, so naming the method also makes the result independent of that
+        # heuristic.
+        tables.append(_reduce_occupied(long_form_data, long_timedim, keys, occupied, "map-reduce"))
+        indices = _slot_positions(occupied, targets, 0, missing)
 
-    # Convert grouping arrays to DataArrays with the correct dimension
-    target_year_da = xr.DataArray(target_year_groups, dims=[long_timedim], name="target_year")
-    cycle_da = xr.DataArray(cycle_groups, dims=[long_timedim], name=cycle_dim)
+    # Replace day-366 targets with the separate pool, including missing pool groups.
+    if pool_time.size:
+        pool_data = da.isel({timedim: pool_time}).rename({timedim: long_timedim})
+        last_day = _reduce_occupied(pool_data, long_timedim, pool_keys, pool_occupied, None)
+        tables.append(last_day.assign_coords(target_year=occupied.size + np.arange(pool_occupied.size)))
+        use_pool = (doy_pos >= 0) & (doy_vals >= last_labels[0])
+        indices[use_pool] = _slot_positions(pool_occupied, targets[use_pool], occupied.size, missing)
+    indices[doy_pos < 0] = missing
+    nan_row = xr.full_like(tables[0].isel(target_year=slice(0, 1)), np.nan).assign_coords(target_year=[missing])
+    climatologies = xr.concat([*tables, nan_row], dim="target_year").chunk({"target_year": -1}).transpose(..., "target_year")
 
-    # flox fills an expected group that received no data by assigning NaN through dask's
-    # `__setitem__`, whose graph build is quadratic in the number of blocks: hours of client
-    # time on the ICON mesh before any task runs. Here the only empty groups are normally
-    # whole target years (the first `window_years` have no history), so reduce over the
-    # years that do have data and pad the rest back with a reindex, which is one indexing
-    # task per block. Any other gap falls back to letting flox fill it.
-    data_years = np.unique(target_year_groups)
-    n_pairs = len(set(zip(target_year_groups.tolist(), cycle_groups.tolist())))
-    complete = len(data_years) > 0 and n_pairs == len(data_years) * len(cycle.labels)
-    reduce_years = data_years if complete else unique_years
-
-    # Use flox with both grouping variables to compute climatologies. The method is named:
-    # flox's automatic choice searches for cohorts with a label-by-label containment matrix that
-    # grows with the square of the (target year, cycle) group count, client-side before any task
-    # runs (a 60-year daily record peaked near 9 GB against 2 GB with map-reduce). Whether flox
-    # then picks cohorts depends on how many blocks the long-form axis has, not on the record
-    # length, so naming the method also makes the result independent of that heuristic.
-    climatologies = flox.xarray.xarray_reduce(
-        long_form_data,
-        target_year_da,
-        cycle_da,
-        dim=long_timedim,
-        func="nanmean",
-        expected_groups=(reduce_years, cycle.labels),
-        isbin=(False, False),
-        method="map-reduce",
-        dtype=np.float32,
-        fill_value=np.nan,
-    )
-
-    # Recompute the day-366 slots from every year's 31 December (see `last_day_pool`) and
-    # splice them in. Every other slot is left exactly as reduced above.
-    pool = last_day_pool(da[time_coord], cycle)
-    if pool is not None and len(pool[0]):
-        positions, slots, last_labels = pool
-        pool_time, pool_target, pool_cycle = [], [], []
-        for position, slot in zip(positions.tolist(), slots.tolist()):
-            year_val = int(year_vals[position])
-            targets = unique_years[(unique_years > year_val) & (unique_years <= year_val + window_years)]
-            targets = targets[targets >= min_year + window_years]
-            pool_time.extend([position] * len(targets))
-            pool_target.extend(targets.tolist())
-            pool_cycle.extend([slot] * len(targets))
-        if pool_time:
-            last_day = flox.xarray.xarray_reduce(
-                da.isel({timedim: np.array(pool_time, dtype=np.int32)}).rename({timedim: long_timedim}),
-                xr.DataArray(np.array(pool_target, dtype=np.int32), dims=[long_timedim], name="target_year"),
-                xr.DataArray(np.array(pool_cycle, dtype=np.int32), dims=[long_timedim], name=cycle_dim),
-                dim=long_timedim,
-                func="nanmean",
-                expected_groups=(reduce_years, last_labels),
-                isbin=(False, False),
-                dtype=np.float32,
-                fill_value=np.nan,
-            )
-            climatologies = xr.concat(
-                [climatologies.sel({cycle_dim: slice(None, int(last_labels[0]) - 1)}), last_day], dim=cycle_dim
-            )
-
-    if len(reduce_years) < len(unique_years):
-        # Pad by position onto one appended all-NaN year. A `reindex(fill_value=nan)` builds its
-        # fill mask by OR-ing per-dimension dask masks of different chunking, which multiplies
-        # the task count across every spatial tile.
-        nan_year = xr.full_like(climatologies.isel(target_year=slice(0, 1)), np.nan)
-        padded = xr.concat([climatologies, nan_year], dim="target_year").chunk({"target_year": -1})
-        position = pd.Series(range(len(reduce_years)), index=reduce_years).reindex(unique_years, fill_value=len(reduce_years))
-        climatologies = padded.isel(target_year=position.to_numpy()).assign_coords(target_year=unique_years)
-    climatologies = climatologies.chunk({"target_year": -1, cycle_dim: -1})
-
-    # Create index arrays for final mapping
-    year_to_idx = pd.Series(range(len(unique_years)), index=unique_years)
-    year_indices = year_to_idx[year_vals].values
-
-    # Select appropriate climatology for each time point. Both slot axes are whole in every tile,
-    # so the (target_year, cycle) pair is one flat position and the time index is one dask array
-    # that every tile references. Pointwise `isel` with two indexers embeds that index in each
-    # tile's tasks instead: the graph grows as tiles x time steps (about 1 GB on a century of
-    # daily data over 7 x 161 x 321 cells).
-    climatologies = climatologies.transpose(..., "target_year", cycle_dim)
-    # The tile was budgeted on the long-form input, which can be shorter than the record (a one-year window, or a
-    # cycle coarser than the time step), so the gather also splits time to keep each output block within budget.
-    n_spatial = climatologies.ndim - 2
-    tile_cells = int(np.prod([max(chunks) for chunks in climatologies.chunks[:n_spatial]]))
+    # Share one Dask time index across all tiles. An embedded index would grow the graph
+    # as tiles x time steps (about 1 GB on a century of daily data over 7 x 161 x 321 cells).
+    tile_cells = int(np.prod([max(chunks) for chunks in climatologies.chunks[:-1]]))
     flat_index = dask.array.from_array(
-        year_indices * climatologies.sizes[cycle_dim] + (doy_vals - 1),
+        indices,
         chunks=max(1, core_dimensions.TASK_ELEMENTS // tile_cells),
     )
-    spatial_index = tuple(range(n_spatial))
+    spatial_index = tuple(range(climatologies.ndim - 1))
+    gather_axis = (climatologies.ndim,)
     result = xr.DataArray(
         dask.array.blockwise(
             _gather_slots,
-            spatial_index + (n_spatial + 2,),
+            spatial_index + gather_axis,
             climatologies.data,
-            spatial_index + (n_spatial, n_spatial + 1),
+            tuple(range(climatologies.ndim)),
             flat_index,
-            (n_spatial + 2,),
+            gather_axis,
             dtype=climatologies.dtype,
             concatenate=True,
         ),
-        dims=climatologies.dims[:-2] + (timedim,),
-        coords={name: coord for name, coord in climatologies.coords.items() if not {"target_year", cycle_dim} & set(coord.dims)},
+        dims=climatologies.dims[:-1] + (timedim,),
+        coords={name: coord for name, coord in climatologies.coords.items() if "target_year" not in coord.dims},
         attrs=climatologies.attrs,
     )
     result.name = climatologies.name  # an unnamed input stays unnamed rather than taking the dask array's name
 
-    result = result.chunk(original_chunk_dict)
+    result = _restore_chunks(result, timedim, original_chunk_dict)
     clear_store_encoding(result)  # the caller may write it; a format-2 input's codecs would not survive zarr 3
     return result
 
@@ -682,8 +644,8 @@ def smoothed_rolling_climatology(
     >>>
     >>> # Compare seasonal cycle smoothness
     >>> # Extract annual cycle for a point
-    >>> point_raw = raw_clim.isel(lat=90, lon=180).sel(time='2010')
-    >>> point_smooth = smooth_clim.isel(lat=90, lon=180).sel(time='2010')
+    >>> point_raw = raw_clim.assign_coords(time=sst.time).isel(lat=90, lon=180).sel(time='2010')
+    >>> point_smooth = smooth_clim.assign_coords(time=sst.time).isel(lat=90, lon=180).sel(time='2010')
     >>>
     >>> print(f"Raw climatology range: {(point_raw.max() - point_raw.min()).compute():.3f}")
     >>> print(f"Smooth climatology range: {(point_smooth.max() - point_smooth.min()).compute():.3f}")
@@ -697,6 +659,7 @@ def smoothed_rolling_climatology(
     """
     # Infer and validate dimensions and coordinates
     dimensions, coordinates = _infer_dims_coords(da, dimensions, coordinates)
+    da = unmask_dataarray(da)
     timedim = dimensions["time"]
     cycle = resolve_cycle(da, coordinates["time"], cycle)
     smooth_max_missing = _check_smooth_max_missing(smooth_max_missing)
@@ -732,20 +695,23 @@ def smoothed_rolling_climatology(
     # centred padding adds near the end of the series, which depends on its length alone, so the result
     # does not depend on the caller's chunking, and a time chunk shorter than the window is no longer an error.
     caller_chunks = dict(zip(da.dims, da.chunks))
-    da = da.chunk(canonical_time_chunks(da, dimensions))
-
     # The time-of-day window is positional, so a sub-daily axis with missing timesteps is smoothed on
     # its regular grid, the missing steps as NaN, and read back at the original timesteps.
     positions = _subdaily_grid_positions(da[coordinates["time"]], stride) if stride > 1 else None
+    grid_length = da.sizes[timedim] if positions is None else int(positions[-1]) + 1
+    # The strided smoother pads both sides of each tile when it can use overlap.
+    halo = (smooth_steps - 1) * stride
+    padded_length = grid_length + 2 * halo if stride > 1 and grid_length > halo else grid_length
+    spatial_tile = tile_spatial_chunks(da, spatial_dims(da, dimensions), input_elements_per_cell=padded_length)
+    # Split space before either assembling the regular grid or merging time.
+    grid = da.chunk(spatial_tile)
     if positions is not None:
-        source = np.zeros(positions[-1] + 1, dtype=np.int64)
-        present = np.zeros(positions[-1] + 1, dtype=bool)
+        source = np.zeros(grid_length, dtype=np.int64)
+        present = np.zeros(grid_length, dtype=bool)
         source[positions] = np.arange(positions.size)
         present[positions] = True
-        grid = da.isel({timedim: source}).where(xr.DataArray(present, dims=timedim))
-        grid = grid.chunk(canonical_time_chunks(grid, dimensions))
-    else:
-        grid = da
+        grid = grid.isel({timedim: source}).where(xr.DataArray(present, dims=timedim))
+    grid = grid.chunk({timedim: -1})
 
     # N.B.: It is more efficient (chunking-wise) to smooth the raw data rather than the climatology
     with rolling_numerics():
@@ -759,6 +725,6 @@ def smoothed_rolling_climatology(
 
     clim = rolling_climatology(da_smoothed, window_years, dimensions, coordinates, cycle)
 
-    clim = clim.chunk(caller_chunks)
+    clim = _restore_chunks(clim, timedim, caller_chunks)
     clear_store_encoding(clim)
     return clim

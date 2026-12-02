@@ -12,6 +12,7 @@ identical to the original ``tracker`` methods.
 import warnings
 from typing import Optional, Tuple
 
+import numpy as np
 import xarray as xr
 from dask.base import is_dask_collection
 
@@ -30,8 +31,8 @@ def validate_rank(
 ) -> None:
     """Reject a field carrying a dimension beyond time and the horizontal ones.
 
-    Tracking operates on a single horizontal level: connected-component labelling,
-    the dilation matrix and the merge ledger are all defined on one 2-D field per
+    The 3-D tracker operates on a single horizontal level: connected-component labelling,
+    the dilation matrix and the merge ledger are all defined on one horizontal field per
     timestep. A field with an extra dimension -- depth, level, member -- is a stack
     of independent tracking problems, not one.
 
@@ -61,6 +62,7 @@ def validate_rank(
         ),
         suggestions=[
             f"Select one level first, e.g. ds.isel({unexpected[0]}=0)",
+            'Declare depth as dimensions["z"] to track 4-D events',
             "Loop over the extra dimension and track each level separately",
             "Check the dimension mapping passed to the tracker",
         ],
@@ -94,6 +96,21 @@ def validate_required_coordinates(data_bin: xr.DataArray, timecoord: str, xcoord
         )
 
 
+def validate_fill_size(value: int, parameter: str) -> None:
+    """Reject a negative or non-integer spatial radius or temporal gap limit."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ConfigurationError(
+            f"{parameter} must be an integer, got {value!r}",
+            context={"provided_value": value, "requirement": "integer"},
+        )
+    if value < 0:
+        raise ConfigurationError(
+            f"{parameter} must be non-negative",
+            details=f"Provided {parameter}={value}",
+            context={"provided_value": value, "requirement": "non-negative"},
+        )
+
+
 def validate_inputs(
     data_bin: xr.DataArray,
     mask: xr.DataArray,
@@ -122,6 +139,7 @@ def validate_inputs(
     unstructured grids), and the (possibly rechunked) ``mask``, ``lat`` and
     ``lon`` so the orchestrator can reassign them.
     """
+    validate_fill_size(T_fill, "T_fill")
     if regional_mode and unstructured_grid:
         raise NotImplementedError("regional_mode is not yet implemented for unstructured grids")
 
@@ -138,7 +156,7 @@ def validate_inputs(
             except Exception:
                 raise create_data_validation_error(
                     "Invalid dimensions for unstructured data",
-                    details=f"Expected 2D array with dimensions ({timedim}, {xdim}), got {list(data_bin.dims)}",
+                    details=f"Expected dimensions ({timedim}, {xdim}), got {list(data_bin.dims)}",
                     suggestions=[
                         "Ensure data has time and cell dimensions only",
                         "Check dimension mapping in function call",
@@ -156,7 +174,7 @@ def validate_inputs(
             except Exception:
                 raise create_data_validation_error(
                     "Invalid dimensions for gridded data",
-                    details=(f"Expected 3D array with dimensions ({timedim}, {ydim}, {xdim}), got {list(data_bin.dims)}"),
+                    details=(f"Expected dimensions ({timedim}, {ydim}, {xdim}), got {list(data_bin.dims)}"),
                     suggestions=[
                         "Ensure data has time, latitude, and longitude dimensions",
                         "Check dimension mapping and coordinate names",

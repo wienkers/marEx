@@ -100,8 +100,9 @@ class SeasonalCycle:
             index = time_coord.dt.dayofyear
         else:
             steps_per_day = self.steps_per_day
-            day_fraction = (time_coord.dt.hour * 3600 + time_coord.dt.minute * 60 + time_coord.dt.second) / 86400.0
-            within_day = np.floor(day_fraction * steps_per_day).astype(np.int32)
+            seconds = time_coord.dt.hour * 3600 + time_coord.dt.minute * 60 + time_coord.dt.second
+            # Missing timestamps propagate through dayofyear below.
+            within_day = (seconds.fillna(0).astype(np.int64) * steps_per_day // 86400).astype(np.int32)
             index = (time_coord.dt.dayofyear - 1) * steps_per_day + within_day + 1
         return index.rename(self.index_name)
 

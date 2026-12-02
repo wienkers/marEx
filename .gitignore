@@ -20,7 +20,7 @@ docs/tutorials/gridded/
 docs/tutorials/regional/
 docs/tutorials/unstructured/
 docs/tutorials/applications/
-docs/tutorials/3d/
+docs/tutorials/4d/
 
 # SLURM job output
 slurm-*.out

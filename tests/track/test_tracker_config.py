@@ -225,6 +225,14 @@ def _grid(**kwargs):
     )
 
 
+@pytest.mark.parametrize("time_chunk", [-1, 2])
+def test_tracker_rejects_negative_time_fill(time_chunk):
+    data = _small_grid().chunk({"time": time_chunk})
+    mask = xr.ones_like(data.isel(time=0, drop=True), dtype=bool)
+    with pytest.raises(ConfigurationError, match="T_fill must be non-negative"):
+        marEx.tracker(data, mask, R_fill=0, T_fill=-2, regional_mode=True, coordinate_units="degrees", quiet=True)
+
+
 def _not_dask(tmp_path):
     data = _small_grid()
     marEx.tracker(
@@ -657,6 +665,63 @@ def test_grid_resolution_areas_reach_the_event_properties(client):
     assert checked == 8, f"expected 2 objects at each of 4 steps, checked {checked}"
 
 
+@pytest.fixture
+def radian_grid():
+    lat = np.arange(-30.0, 31.0, 10.0)
+    lon = np.arange(0.0, 360.0, 10.0)
+    field = np.zeros((3, lat.size, lon.size), dtype=bool)
+    field[:, 1:4, 25:28] = True
+    data = xr.DataArray(field, dims=("time", "lat", "lon"), coords={"time": np.arange(3), "lat": lat, "lon": lon}).chunk(
+        {"time": 1}
+    )
+    mask = xr.ones_like(data.isel(time=0, drop=True), dtype=bool)
+    mask[0, 0] = False
+    areas = xr.DataArray(np.arange(1, lat.size * lon.size + 1).reshape(lat.size, lon.size), dims=("lat", "lon"), coords=mask.coords)
+    return data, mask, areas
+
+
+@pytest.mark.parametrize("area_source", ["unit", "supplied", "resolution"])
+def test_gridded_radian_input_matches_degree_tracking(client, radian_grid, area_source):
+    data, mask, areas = radian_grid
+    coords = {name: np.deg2rad(data[name]) for name in ("lat", "lon")}
+    radians = data.assign_coords(coords)
+    reverse = {"lat": slice(None, None, -1), "lon": slice(None, None, -1)}
+    rad_mask = mask.assign_coords(coords).isel(reverse)
+    rad_areas = areas.assign_coords(coords).isel(reverse)
+    kwargs = dict(R_fill=0, T_fill=0, area_filter_absolute=1.0, allow_merging=True, quiet=True)
+    if area_source == "resolution":
+        kwargs["grid_resolution"] = 10.0
+    degrees_tracker = marEx.tracker(
+        data, mask, coordinate_units="degrees", cell_areas=areas if area_source == "supplied" else None, **kwargs
+    )
+    radian_tracker = marEx.tracker(
+        radians, rad_mask, coordinate_units="radians", cell_areas=rad_areas if area_source == "supplied" else None, **kwargs
+    )
+    np.testing.assert_array_equal(radian_tracker.mask, mask)
+    np.testing.assert_array_equal(radian_tracker.cell_area, degrees_tracker.cell_area)
+    xr.testing.assert_identical(radian_tracker.lat_init, radians.lat)
+    xr.testing.assert_identical(radian_tracker.lon_init, radians.lon)
+    ref, rad = degrees_tracker.run().compute(), radian_tracker.run().compute()
+    xr.testing.assert_identical(rad.lat, radians.lat)
+    xr.testing.assert_identical(rad.lon, radians.lon)
+    for name in ("ID_field", "presence", "area"):
+        np.testing.assert_array_equal(rad[name], ref[name])
+    assert rad.centroid.attrs["units"] == "radians"
+    np.testing.assert_array_max_ulp(rad.centroid, np.deg2rad(ref.centroid), maxulp=1)
+    assert (rad.centroid.isel(component=1) > np.pi).all().item()
+
+
+@pytest.mark.parametrize("name", ["mask", "cell_areas"])
+def test_gridded_radian_input_rejects_shifted_labels(radian_grid, name):
+    data, mask, areas = radian_grid
+    coords = {dim: np.deg2rad(data[dim]) for dim in ("lat", "lon")}
+    shifted = {**coords, "lon": coords["lon"] + 0.01}
+    mask = mask.assign_coords(shifted if name == "mask" else coords)
+    areas = areas.assign_coords(shifted if name == "cell_areas" else coords)
+    with pytest.raises(ConfigurationError, match=rf"The {name}'s 'lon' coordinate does not match the data's"):
+        marEx.tracker(data.assign_coords(coords), mask, cell_areas=areas, R_fill=0, coordinate_units="radians", quiet=True)
+
+
 def test_prune_removes_only_stale_temp_stores(tmp_path):
     """A temp store older than the age limit goes; a fresh one, a checkpoint and an unrelated directory stay."""
     from marEx.track.tracker import _TEMP_STORE_MAX_AGE_S, _prune_stale_temp_stores
@@ -782,3 +847,21 @@ def test_validate_unstructured_chunking():
         neighbours_out, cell_areas_out = validate_unstructured_chunking(single_nb, single_ca, "ncells")
     assert len(neighbours_out.chunksizes["ncells"]) == 1
     assert len(cell_areas_out.chunksizes["ncells"]) == 1
+
+
+def test_tracker_signature_shows_the_constructor_arguments():
+    """``__new__`` dispatches on ``*args, **kwargs``; help(), Shift-Tab and autodoc must still show ``__init__``."""
+    from marEx.track.volumetric.tracker4d import VolumetricTracker
+
+    two_d = inspect.signature(marEx.tracker).parameters
+    assert list(two_d)[:2] == ["data_bin", "mask"]
+    assert "self" not in two_d and "area_filter_quartile" in two_d
+
+    four_d = inspect.signature(VolumetricTracker).parameters
+    assert "volume_filter_quartile" in four_d and "self" not in four_d
+
+    class Custom(marEx.tracker):
+        def __init__(self, data_bin, extra):
+            super().__init__(data_bin)
+
+    assert list(inspect.signature(Custom).parameters) == ["data_bin", "extra"]
