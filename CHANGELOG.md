@@ -12,6 +12,7 @@ All notable changes to marEx are documented here. The format follows [Keep a Cha
 - The merge dataset from `run(return_merges=True)` names events: `parent_event_IDs` and `child_event_IDs`, aligned with `parent_IDs` and `child_IDs`, and `n_parent_events`. Existing variables are unchanged.
 - The merge dataset records splits on every tracker (`split_time`, `split_parent_IDs`, `split_child_IDs`, `split_event_IDs`, `n_split_children`), the events carry a `total_splits` attribute, and `plot_event_summary` marks splits when given the merge dataset.
 - A 4-D example, `examples/4d/`, on GLORYS12 data for the northeast Pacific "Blob": `00_download_glorys12`, `01_preprocess_extremes`, `02_track_extremes_4d` and `03_visualise_events`.
+- Detection and tracking outputs record `marEx_version`, `marEx_author`, `marEx_doi` and `marEx_software_license` as top-level provenance attributes. The software licence is recorded separately from the input data's licence.
 
 ### Changed
 

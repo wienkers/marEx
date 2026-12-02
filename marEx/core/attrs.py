@@ -1,5 +1,5 @@
 """
-NetCDF-safe attribute coercion.
+Output provenance and NetCDF-safe attribute coercion.
 
 Serialising an xarray object to NetCDF rejects attribute values that have no
 NetCDF type (``None``, ``bool``, nested containers). These helpers coerce an
@@ -15,6 +15,34 @@ from ..logging_config import get_logger
 
 # Get module logger
 logger = get_logger(__name__)
+
+MAREX_AUTHOR = "Aaron Wienkers"
+MAREX_DOI = "https://doi.org/10.5281/zenodo.16922881"
+MAREX_SOFTWARE_LICENSE = "AGPL-3.0-or-later"
+PROVENANCE_ATTR_KEYS = ("marEx_version", "marEx_author", "marEx_doi", "marEx_software_license")
+
+
+def add_provenance_attrs(obj: Union[xr.Dataset, xr.DataArray]) -> Union[xr.Dataset, xr.DataArray]:
+    """Set marEx provenance on the object's top-level attributes in place."""
+    from .. import __version__
+
+    obj.attrs.update(
+        {
+            "marEx_version": __version__,
+            "marEx_author": MAREX_AUTHOR,
+            "marEx_doi": MAREX_DOI,
+            "marEx_software_license": MAREX_SOFTWARE_LICENSE,
+        }
+    )
+    return obj
+
+
+def _without_provenance_attrs(data: xr.DataArray) -> xr.DataArray:
+    """Keep input software provenance out of derived variables and intermediate stores."""
+    if any(key in data.attrs for key in PROVENANCE_ATTR_KEYS):
+        data = data.copy(deep=False)
+        data.attrs = {key: value for key, value in data.attrs.items() if key not in PROVENANCE_ATTR_KEYS}
+    return data
 
 
 def _coerce_netcdf_safe(value: Any) -> Any:

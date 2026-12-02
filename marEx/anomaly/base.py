@@ -12,6 +12,7 @@ from typing import Dict, List, Literal, Optional, Tuple
 import xarray as xr
 from dask.base import is_dask_collection
 
+from ..core.attrs import _without_provenance_attrs, add_provenance_attrs
 from ..core.compute_mode import Materialiser
 from ..core.dimensions import canonical_time_chunks
 from ..core.time_axis import SeasonalCycle
@@ -218,7 +219,7 @@ def compute_normalised_anomaly(
     dimensions, coordinates = _infer_dims_coords(da, dimensions, coordinates)
     from ..core.validation import unmask_dataarray
 
-    da = unmask_dataarray(da)
+    da = _without_provenance_attrs(unmask_dataarray(da))
 
     # Same guard as the ``anomaly.compute`` stage entry point. This function is a public
     # entry point in its own right, and without the check a numpy-backed array fails deep
@@ -268,6 +269,7 @@ def compute_normalised_anomaly(
     for name in ("dat_anomaly", "dat_stn"):
         if name in ds and dimensions["time"] in ds[name].dims:
             ds[name] = ds[name].chunk({d: caller_chunks[d] for d in ds[name].dims if d in caller_chunks})
+    add_provenance_attrs(ds)
     return ds
 
 

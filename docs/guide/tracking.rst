@@ -375,6 +375,8 @@ closing, opening and filtering. It is measured against the input before any
 how much area the morphology added or removed. ``accepted_area_fraction`` is the share of
 object area that survives the area filter.
 
+The events and merge datasets both include :ref:`output-provenance`. The events dataset also inherits metadata from the input binary DataArray. Use ``assign_attrs`` to attach any relevant attributes from a parent Dataset to that DataArray.
+
 With ``run(return_merges=True)`` the tracker also returns a second Dataset with one entry per
 merge: ``parent_IDs``, ``child_IDs``, ``overlap_areas``, ``merge_time``, ``n_parents`` and
 ``n_children``. These IDs are the per-timestep object IDs from the identification step, and a

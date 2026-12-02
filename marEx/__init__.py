@@ -124,10 +124,10 @@ __all__ = [
 ]
 
 # Version information
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 
 try:
     __version__ = version("marEx")
-except ImportError:
+except PackageNotFoundError:
     # Package is not installed
     __version__ = "unknown"

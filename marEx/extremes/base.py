@@ -17,6 +17,7 @@ import dask
 import numpy as np
 import xarray as xr
 
+from ..core.attrs import _without_provenance_attrs, add_provenance_attrs
 from ..core.compute_mode import Materialiser
 from ..core.dimensions import horizontal_dims
 from ..core.time_axis import SeasonalCycle, resolve_cycle
@@ -128,7 +129,7 @@ class BinSpec:
         return int(round(2.0 * self.max_anomaly / self.precision))
 
 
-def _warn_deprecated_bin_args(max_anomaly: Optional[float], n_bins: Optional[int]) -> None:
+def _warn_deprecated_bin_args(max_anomaly: Optional[float], n_bins: Optional[int], *, stacklevel: int = 3) -> None:
     """``max_anomaly`` and ``n_bins`` are no longer part of the public interface."""
     for name, value in (("max_anomaly", max_anomaly), ("n_bins", n_bins)):
         if value is not None:
@@ -137,7 +138,7 @@ def _warn_deprecated_bin_args(max_anomaly: Optional[float], n_bins: Optional[int
                 "data (the requested tail's side, regrown if a threshold reaches its edge), and `precision` "
                 "alone sets the bin width.",
                 FutureWarning,
-                stacklevel=3,
+                stacklevel=stacklevel,
             )
 
 
@@ -556,23 +557,59 @@ def identify_extremes(
     >>> std_31day = thresholds_smooth.std(dim='dayofyear').mean().compute()
     >>> print(f"Threshold variability: 11-day={std_11day:.3f}, 31-day={std_31day:.3f}")
     """
-    # A None materialiser means "default to persist mode", which keeps every existing
-    # caller, doctest and test working unchanged.
-    if materialiser is None:
-        materialiser = Materialiser("persist")
-
-    # Configure logging if verbose/quiet parameters are provided
     if verbose is not None or quiet is not None:
         configure_logging(verbose=verbose, quiet=quiet)
 
+    extremes, thresholds = _identify_extremes_core(
+        da,
+        method_extreme,
+        threshold_percentile,
+        dimensions,
+        coordinates,
+        window_days,
+        window_spatial,
+        method_percentile,
+        precision,
+        max_anomaly,
+        n_bins=n_bins,
+        materialiser=Materialiser("persist") if materialiser is None else materialiser,
+        threshold_label=threshold_label,
+        cycle=cycle,
+        tail=tail,
+        bin_spec_out=bin_spec_out,
+    )
+    add_provenance_attrs(extremes)
+    add_provenance_attrs(thresholds)
+    return extremes, thresholds
+
+
+def _identify_extremes_core(
+    da: xr.DataArray,
+    method_extreme: Literal["global_percentile", "seasonal_percentile"],
+    threshold_percentile: float,
+    dimensions: Optional[Dict[str, str]],
+    coordinates: Optional[Dict[str, str]],
+    window_days: int,
+    window_spatial: Optional[int],
+    method_percentile: Literal["exact", "approximate"],
+    precision: Optional[float],
+    max_anomaly: Optional[float],
+    *,
+    n_bins: Optional[int],
+    materialiser: Materialiser,
+    threshold_label: str,
+    cycle: Optional[SeasonalCycle],
+    tail: Literal["upper", "lower"],
+    bin_spec_out: Optional[list],
+) -> Tuple[xr.DataArray, xr.DataArray]:
     logger.debug(f"Identifying extremes using {method_extreme} method - {threshold_percentile}th percentile")
-    _warn_deprecated_bin_args(max_anomaly, n_bins)
+    _warn_deprecated_bin_args(max_anomaly, n_bins, stacklevel=4)
 
     # Infer and validate dimensions and coordinates
     dimensions, coordinates = _infer_dims_coords(da, dimensions, coordinates)
     from ..core.validation import unmask_dataarray
 
-    da = unmask_dataarray(da)
+    da = _without_provenance_attrs(unmask_dataarray(da))
 
     # Validate method_percentile parameter
     valid_methods = ["exact", "approximate"]

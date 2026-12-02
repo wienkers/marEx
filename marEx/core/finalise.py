@@ -1,9 +1,10 @@
 """
 Shared output finalisation.
 
-Every marEx entry point that returns a Dataset ends the same way: rechunk to the
+The high-level anomaly and extremes entry points rechunk to the
 caller's requested layout, clear stale encoding, materialise according to the
-compute mode, and coerce attributes into a form both Zarr and NetCDF accept.
+compute mode, record marEx provenance, and coerce attributes into a form both
+Zarr and NetCDF accept.
 That tail is identical whether the caller asked for anomalies alone, extremes
 alone, or the full chain, so it lives here rather than in any one of them.
 """
@@ -16,7 +17,7 @@ import dask
 import xarray as xr
 
 from ..logging_config import get_logger, log_dask_info, log_memory_usage, log_timing
-from .attrs import make_netcdf_safe_attrs
+from .attrs import add_provenance_attrs, make_netcdf_safe_attrs
 from .dimensions import TASK_ELEMENTS, extra_dim_chunks, horizontal_dims
 from .encoding import clear_store_encoding
 
@@ -191,4 +192,5 @@ def finalise_dataset(
 
     # Ensure the returned dataset is directly saveable to *both* Zarr and NetCDF.
     # Booleans/None in attrs round-trip through Zarr but break Dataset.to_netcdf.
+    add_provenance_attrs(ds)
     return make_netcdf_safe_attrs(ds)

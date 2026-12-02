@@ -11,6 +11,7 @@ from typing import Dict, Optional
 import numpy as np
 import xarray as xr
 
+from ..core.attrs import _without_provenance_attrs
 from ..core.dimensions import spatial_dims
 from ..core.time_axis import SeasonalCycle
 from ..core.validation import _infer_dims_coords, unmask_dataarray
@@ -40,11 +41,13 @@ def _compute_anomaly_shifting_baseline(
     """
     # Infer and validate dimensions and coordinates
     dimensions, coordinates = _infer_dims_coords(da, dimensions, coordinates)
-    da = unmask_dataarray(da)
+    da = _without_provenance_attrs(unmask_dataarray(da))
 
     # Compute smoothed rolling climatology
-    climatology_smoothed = smoothed_rolling_climatology(
-        da, window_years, smooth_days, dimensions, coordinates, cycle, smooth_max_missing=smooth_max_missing
+    climatology_smoothed = _without_provenance_attrs(
+        smoothed_rolling_climatology(
+            da, window_years, smooth_days, dimensions, coordinates, cycle, smooth_max_missing=smooth_max_missing
+        )
     )
 
     # Compute anomaly as difference from climatology

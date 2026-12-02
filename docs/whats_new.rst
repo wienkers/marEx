@@ -7,6 +7,7 @@ Unreleased
 
 * **4-D spatiotemporal event tracking.** Declare depth as ``dimensions["z"]`` and the tracker follows events through ``(time, depth, lat, lon)`` on lat/lon grids, with volumes in m\ :sup:`3`. See :ref:`tracking-in-4d` and the :doc:`GLORYS12 notebooks <tutorials/4d>`.
 * **Merge log in event IDs.** The merge dataset gains ``parent_event_IDs`` and ``child_event_IDs``, so each merge row lists the events involved. The merge dataset also records splits, which :func:`marEx.plotX.plot_event_summary` marks.
+* **Output provenance.** Detection and tracking outputs record ``marEx_version``, ``marEx_author``, ``marEx_doi`` and ``marEx_software_license``. See :ref:`output-provenance`.
 * **Minimum Dask version.** marEx now requires ``dask[complete]>=2026.1.1`` (was ``>=2025.9.0``). Older ``distributed`` releases have a cross-site scripting vulnerability in the Dask dashboard (CVE-2026-23528).
 
 What's New in 5.0

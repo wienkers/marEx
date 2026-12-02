@@ -17,6 +17,7 @@ from typing import Dict, Literal, Optional, Tuple, Union
 import numpy as np
 import xarray as xr
 
+from ...core.attrs import _without_provenance_attrs
 from ...core.compute_mode import Materialiser, create_staging_dir, datetime_coordinate_dtypes
 from ...exceptions import ConfigurationError, DataValidationError, TrackingError
 from ...logging_config import configure_logging, get_logger, log_dask_info, log_memory_usage, log_timing
@@ -259,6 +260,7 @@ class VolumetricTracker(tracker):
             cell_volumes = align_to_data(cell_volumes, as_given, label_axes, "cell_volumes", wet_columns=wet_columns)
         if cell_areas is not None and grid_resolution is None:  # grid_resolution overrides cell_areas
             cell_areas = align_to_data(cell_areas, as_given, label_axes, "cell_areas", wet_columns=wet_columns)
+        data_bin = _without_provenance_attrs(data_bin)
         self.data_attrs = dict(data_bin.attrs)
 
         _validation.validate_required_coordinates(data_bin, self.timecoord, self.xcoord, self.ycoord)

@@ -22,6 +22,7 @@ import pytest
 import xarray as xr
 
 import marEx
+from marEx.core.attrs import MAREX_AUTHOR, MAREX_DOI, MAREX_SOFTWARE_LICENSE, PROVENANCE_ATTR_KEYS
 from marEx.track.tracker import tracker as _Tracker
 
 from ..conftest import assert_count_in_reasonable_range, assert_reasonable_bounds
@@ -54,7 +55,8 @@ MERGE_VARS_NEWER_THAN_GOLDEN = [
     "split_event_IDs",
     "n_split_children",
 ]
-EVENT_ATTRS_NEWER_THAN_GOLDEN = ["total_splits"]
+EVENT_ATTRS_NEWER_THAN_GOLDEN = ["total_splits", *PROVENANCE_ATTR_KEYS]
+MERGE_ATTRS_NEWER_THAN_GOLDEN = list(PROVENANCE_ATTR_KEYS)
 
 
 def _open_golden():
@@ -78,6 +80,12 @@ def test_golden_run_exercises_merge_and_split(golden_run):
     assert_count_in_reasonable_range(events.attrs["total_merges"], 29, tolerance=2)
 
 
+def test_outputs_record_provenance(golden_run):
+    expected = (marEx.__version__, MAREX_AUTHOR, MAREX_DOI, MAREX_SOFTWARE_LICENSE)
+    for ds in golden_run:
+        assert tuple(ds.attrs[key] for key in PROVENANCE_ATTR_KEYS) == expected
+
+
 def test_outputs_identical_to_golden(golden_run):
     """The events and merges datasets, every load-bearing array and every attr match the baseline exactly.
 
@@ -85,15 +93,13 @@ def test_outputs_identical_to_golden(golden_run):
     events, merges = golden_run
     golden_events, golden_merges = _open_golden()
     failures = []
-    # The baseline predates these attributes, and their values are pinned by the split tests below.
+    # The split and provenance tests pin the attributes added after the baseline.
     trimmed_events = events.copy()
     trimmed_events.attrs = {k: v for k, v in events.attrs.items() if k not in EVENT_ATTRS_NEWER_THAN_GOLDEN}
+    trimmed_merges = merges.drop_vars(MERGE_VARS_NEWER_THAN_GOLDEN)
+    trimmed_merges.attrs = {k: v for k, v in merges.attrs.items() if k not in MERGE_ATTRS_NEWER_THAN_GOLDEN}
     check(failures, "events dataset", lambda: xr.testing.assert_identical(trimmed_events, golden_events))
-    check(
-        failures,
-        "merges dataset",
-        lambda: xr.testing.assert_identical(merges.drop_vars(MERGE_VARS_NEWER_THAN_GOLDEN), golden_merges),
-    )
+    check(failures, "merges dataset", lambda: xr.testing.assert_identical(trimmed_merges, golden_merges))
     for name in ("ID_field", "global_ID", "presence", "area", "centroid", "merge_ledger"):
         check(
             failures,

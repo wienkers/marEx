@@ -37,6 +37,7 @@ from dask.distributed import wait
 from numpy.typing import NDArray
 
 from .._dependencies import warn_missing_dependency
+from ..core.attrs import _without_provenance_attrs, add_provenance_attrs
 from ..core.compute_mode import (
     Materialiser,
     create_staging_dir,
@@ -633,6 +634,7 @@ class tracker:
         # the descriptive error rather than a bare KeyError from the indexing below.
         _validation.validate_required_coordinates(data_bin, self.timecoord, self.xcoord, self.ycoord)
         self._datetime_coordinate_dtypes = datetime_coordinate_dtypes(data_bin)
+        data_bin = _without_provenance_attrs(data_bin)
 
         self.lat_init = data_bin[self.ycoord].persist()  # Save in original units
         self.lon_init = data_bin[self.xcoord].persist()
@@ -1097,6 +1099,7 @@ class tracker:
         own_datetimes = frozenset(dtypes).difference((self.timecoord, self.timedim))
         _match_datetime_precision(events_ds, time_dtype, own_datetimes)
         _match_datetime_precision(merges_ds, time_dtype, own_datetimes)
+        add_provenance_attrs(events_ds)
 
         # Streaming mode returns a dataset that reads lazily from the staged zarr stores,
         # so the staging directory deliberately OUTLIVES this call. The caller writes its
@@ -1109,6 +1112,7 @@ class tracker:
             events_ds.encoding["marex_staging_dir"] = str(self.staging_dir)
 
         if self.allow_merging and return_merges:
+            add_provenance_attrs(merges_ds)
             logger.debug("Returning both events and merge datasets")
             return events_ds, merges_ds
         else:

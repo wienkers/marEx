@@ -12,6 +12,7 @@ from typing import Dict, List, Literal, Optional, Union
 
 import xarray as xr
 
+from ..core.attrs import _without_provenance_attrs
 from ..core.compute_mode import Materialiser, create_staging_dir
 from ..core.dimensions import resolve_dims
 from ..core.finalise import finalise_dataset, split_large_chunks
@@ -19,7 +20,7 @@ from ..core.time_axis import SeasonalCycle, cadence_index_name
 from ..core.validation import _infer_dims_coords, unmask_dataarray
 from ..exceptions import ConfigurationError, create_data_validation_error
 from ..logging_config import configure_logging, get_logger, log_memory_usage, log_timing
-from .base import identify_extremes, reject_empty_series, resolve_window_spatial
+from .base import _identify_extremes_core, reject_empty_series, resolve_window_spatial
 
 # Get module logger
 logger = get_logger(__name__)
@@ -128,9 +129,9 @@ def _extremes_core(
             suggestions=[f"Use method='{METHODS[0]}' (the default)"],
         )
 
-    # Checked here rather than only inside `identify_extremes`'s bin derivation, which the
+    # Checked here rather than only inside the bin derivation, which the
     # exact path skips: an empty series otherwise reached a bare ZeroDivisionError there.
-    # `identify_extremes` resolves the bin geometry once (a fused pass over the anomaly when
+    # `_identify_extremes_core` resolves the bin geometry once (a fused pass over the anomaly when
     # it is derived), regrows it if a threshold reached its edge, and hands back what it used.
     reject_empty_series(anomalies)
     used_spec: list = []
@@ -145,7 +146,7 @@ def _extremes_core(
             f"Identifying extremes with parameters: method={method}, "
             f"percentile={threshold_percentile}%, method_percentile={method_percentile}"
         )
-        extremes, thresholds = identify_extremes(
+        extremes, thresholds = _identify_extremes_core(
             anomalies,
             method,
             threshold_percentile,
@@ -315,11 +316,12 @@ def identify(
                 data_info={"available_variables": list(data.data_vars)},
             )
         ds = data
-        anomalies = unmask_dataarray(data.dat_anomaly)
-        if anomalies is not data.dat_anomaly:
+        input_anomalies = data.dat_anomaly
+        anomalies = _without_provenance_attrs(unmask_dataarray(input_anomalies))
+        if anomalies is not input_anomalies:
             ds = ds.assign(dat_anomaly=anomalies)
     else:
-        anomalies = unmask_dataarray(data)
+        anomalies = _without_provenance_attrs(unmask_dataarray(data))
         ds = xr.Dataset({"dat_anomaly": anomalies})
 
     logger.info(f"Identifying extremes - method: {method}, percentile: {threshold_percentile}%")
@@ -331,7 +333,7 @@ def identify(
     if dims.extra:
         logger.info(f"Extra (non-horizontal) dimensions detected and carried through: {list(dims.extra)}")
 
-    # NOT resolved here. `identify_extremes` resolves it inside the seasonal branch and
+    # NOT resolved here. `_identify_extremes_core` resolves it inside the seasonal branch and
     # `_identify_extremes_seasonal` resolves it again for its own use; both are cheap and
     # deterministic from the same coordinate. Resolving eagerly would run `infer_cycle`
     # -- which raises on a mixed-cadence axis -- on the `global_percentile` path, which

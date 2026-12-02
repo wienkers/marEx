@@ -17,6 +17,7 @@ import xarray as xr
 from dask import persist
 
 from ..core import dimensions as core_dimensions
+from ..core.attrs import _without_provenance_attrs, add_provenance_attrs
 from ..core.dimensions import spatial_dims, tile_spatial_chunks
 from ..core.encoding import clear_store_encoding
 from ..core.numerics import rolling_numerics
@@ -200,9 +201,8 @@ def rolling_climatology(
     >>> large_climatology = marEx.anomaly.rolling_climatology(large_sst)
     >>> # Output maintains input chunking structure
     """
-    # Infer and validate dimensions and coordinates
     dimensions, coordinates = _infer_dims_coords(da, dimensions, coordinates)
-    da = unmask_dataarray(da)
+    da = _without_provenance_attrs(unmask_dataarray(da))
     timedim = dimensions["time"]
     time_coord = coordinates["time"]
     cycle = resolve_cycle(da, time_coord, cycle)
@@ -242,7 +242,7 @@ def rolling_climatology(
         template = da.drop_vars([name for name, coord in da.coords.items() if timedim in coord.dims])
         result = xr.full_like(template.transpose(..., timedim), np.nan, dtype=np.float32).chunk(original_chunk_dict)
         clear_store_encoding(result)
-        return result
+        return add_provenance_attrs(result)
 
     # Expected groups with no observations make flox build a Dask setitem graph whose
     # client cost is quadratic in the block count. Keep only occupied pairs and one
@@ -316,7 +316,7 @@ def rolling_climatology(
 
     result = _restore_chunks(result, timedim, original_chunk_dict)
     clear_store_encoding(result)  # the caller may write it; a format-2 input's codecs would not survive zarr 3
-    return result
+    return add_provenance_attrs(result)
 
 
 _FLOAT32_EXACT_COUNT = 2**24
@@ -657,9 +657,8 @@ def smoothed_rolling_climatology(
     >>> large_sst = sst.chunk({'time': 25, 'lat': 45, 'lon': 90})
     >>> efficient_clim = marEx.anomaly.smoothed_rolling_climatology(large_sst)
     """
-    # Infer and validate dimensions and coordinates
     dimensions, coordinates = _infer_dims_coords(da, dimensions, coordinates)
-    da = unmask_dataarray(da)
+    da = _without_provenance_attrs(unmask_dataarray(da))
     timedim = dimensions["time"]
     cycle = resolve_cycle(da, coordinates["time"], cycle)
     smooth_max_missing = _check_smooth_max_missing(smooth_max_missing)
@@ -727,4 +726,4 @@ def smoothed_rolling_climatology(
 
     clim = _restore_chunks(clim, timedim, caller_chunks)
     clear_store_encoding(clim)
-    return clim
+    return add_provenance_attrs(clim)

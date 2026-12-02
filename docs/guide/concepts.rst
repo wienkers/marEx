@@ -28,6 +28,18 @@ The Pipeline
 boolean ``extreme_events`` field (and, optionally, the ``mask``) from any source, so a
 threshold computed elsewhere can be tracked directly.
 
+.. _output-provenance:
+
+Output Provenance
+=================
+
+The anomaly, extremes and tracking APIs record four attributes on each returned Dataset or standalone DataArray. On a Dataset they are global attributes. A standalone DataArray stores them on its variable when written to Zarr or NetCDF.
+
+* ``marEx_version`` is the installed package version, including any development suffix, or ``"unknown"`` when package metadata is unavailable.
+* ``marEx_author`` is ``"Aaron Wienkers"``.
+* ``marEx_doi`` is the software citation DOI, ``"https://doi.org/10.5281/zenodo.16922881"``.
+* ``marEx_software_license`` is ``"AGPL-3.0-or-later"`` and describes the software licence. Record any licence or attribution for the data itself separately, for example in ``license``.
+
 Vocabulary
 ==========
 
