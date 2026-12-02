@@ -278,7 +278,7 @@ Installation
    a source checkout use ``pip install -e .``.
 
 Dependency conflicts
-   Use a clean environment. marEx needs Python 3.10 or later and ``dask[complete]`` 2025.9 or
+   Use a clean environment. marEx needs Python 3.10 or later and ``dask[complete]`` 2026.1.1 or
    later. Both Zarr 2.18 and Zarr 3 are supported.
 
 Missing optional features

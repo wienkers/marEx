@@ -46,7 +46,7 @@ dynamic = ["version"]
 dependencies = [
     "numpy",
     "xarray[complete]",
-    "dask[complete]>=2025.9.0",
+    "dask[complete]>=2026.1.1",
     "netcdf4",
     "zarr>=2.18",
     "scipy",

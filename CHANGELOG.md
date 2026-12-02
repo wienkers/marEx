@@ -13,6 +13,10 @@ All notable changes to marEx are documented here. The format follows [Keep a Cha
 - The merge dataset records splits on every tracker (`split_time`, `split_parent_IDs`, `split_child_IDs`, `split_event_IDs`, `n_split_children`), the events carry a `total_splits` attribute, and `plot_event_summary` marks splits when given the merge dataset.
 - A 4-D example, `examples/4d/`, on GLORYS12 data for the northeast Pacific "Blob": `00_download_glorys12`, `01_preprocess_extremes`, `02_track_extremes_4d` and `03_visualise_events`.
 
+### Changed
+
+- The minimum dask version is now 2026.1.1 (`dask[complete]>=2026.1.1`, was `>=2025.9.0`). Older `distributed` releases have a cross-site scripting vulnerability in the Dask dashboard (CVE-2026-23528). The flaw is in `distributed`, not in marEx.
+
 ### Fixed
 
 - On cartopy 0.26 and later, `PlateCarree(central_longitude=...)` was treated as centred on 0: plotX cut grid cells at the wrong longitude seam and the 4-D map helpers warned about the wrong one.

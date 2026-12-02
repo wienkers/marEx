@@ -8,7 +8,7 @@ marEx needs Python 3.10 to 3.13 and runs on Linux, macOS and Windows. Install th
 
    pip install marEx
 
-The core install covers all three modules (anomalies, extremes, tracking) and the plotting accessor. The dependencies include ``dask[complete]>=2025.9.0``, ``zarr>=2.18``, ``flox>=0.10.1``, ``numba`` and ``xarray``.
+The core install covers all three modules (anomalies, extremes, tracking) and the plotting accessor. The dependencies include ``dask[complete]>=2026.1.1``, ``zarr>=2.18``, ``flox>=0.10.1``, ``numba`` and ``xarray``.
 
 Optional Extras
 ===============

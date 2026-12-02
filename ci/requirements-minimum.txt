@@ -1,7 +1,7 @@
 # Constraints for compat.yml's `minimum` leg (py3.10): the oldest versions marEx is tested against.
 # Used as `pip install -c ci/requirements-minimum.txt -e ".[test]"`.
-dask==2025.9.0
-distributed==2025.9.0
+dask==2026.1.1
+distributed==2026.1.1
 zarr==2.18.*
 flox==0.10.1
 xarray==2025.6.1

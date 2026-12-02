@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The declared floors (dask 2025.9.0) and the zarr 2 path.
+          # The declared floors (dask 2026.1.1) and the zarr 2 path.
           - leg: minimum
             python-version: "3.10"
           # Newest releases (zarr 3) with every optional extra except jax/jaxlib
