@@ -2,8 +2,8 @@
 # unstructured/01_preprocess_extremes.ipynb and unstructured/02_id_track_events.ipynb.
 # Input and grid file are DKRZ Levante paths; elsewhere point `input.path` and `grid.file` at your own.
 
-output_dir: ${MAREX_SCRATCH}/marEx/examples/unstructured
-scratch_dir: ${MAREX_SCRATCH}/marEx/batch   # streaming detect stages ~460 GB here at its peak
+output_dir: ${MAREX_SCRATCH}/marEx_data/output/examples/unstructured
+scratch_dir: ${MAREX_SCRATCH}/marEx_data/scratch/batch   # streaming detect stages ~460 GB here at its peak
 
 dask_config:
   distributed.admin.large-graph-warning-threshold: 2GB   # the detect graph on the full mesh is ~1.4 GiB
@@ -81,7 +81,7 @@ track:
         nn_partitioning: true
 
 smoke:
-  output_dir: ${MAREX_SCRATCH}/marEx/examples/unstructured_smoke
+  output_dir: ${MAREX_SCRATCH}/marEx_data/scratch/runs/unstructured_smoke
   # Space is not subset: the neighbour indices refer to the whole mesh. One year of input, one month tracked.
   input:
     time: [2012-01-01, 2012-12-31]

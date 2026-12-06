@@ -42,7 +42,7 @@ progress for N minutes and records it as `stalled`. Keep it at 0 for the tracker
 | setting | how | default |
 | --- | --- | --- |
 | input store | `MAREX_LTM_STORE` | `$MAREX_SCRATCH/marEx_data/input/fesom_sst6h/fesom_sst_6hourly_1971-2050.zarr` |
-| outputs, staging, spill | `--out-dir` | `$MAREX_SCRATCH/marEx/ltm` |
+| outputs, staging, spill | `--out-dir` | `$MAREX_SCRATCH/marEx_data/scratch/ltm` |
 | Python | `MAREX_PYTHON` | `python` on `PATH` |
 
 Always pass `--memory-limit`, so the workers are sized to the job. A Dask `LocalCluster` otherwise sizes itself from the

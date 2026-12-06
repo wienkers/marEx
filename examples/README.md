@@ -25,7 +25,7 @@ the input, detect at depth, track the events in 4-D as volumes and visualise the
 
 ## Paths
 
-The tutorials write output under `scratch_dir/marEx/examples/`. To run them on another system, change `scratch_dir` and the input paths in their setup cells. The input sources are:
+The tutorials write output under `scratch_dir/marEx_data/output/examples/`, with temporary staging and Dask spill under `scratch_dir/marEx_data/scratch/`. To run them on another system, change `scratch_dir` and the input paths in their setup cells. The input sources are:
 
 - **gridded**: OSTIA daily SST (CMEMS OSTIA L4), regridded to 0.25° and stored as `ostia/ostia.zarr`.
 - **regional**: the same OSTIA product at full resolution, read through the public EERIE intake catalogue.

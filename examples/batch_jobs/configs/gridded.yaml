@@ -4,8 +4,8 @@
 # Strings may use environment variables and `~`. Here MAREX_SCRATCH is your large scratch area
 # (on Levante: export MAREX_SCRATCH=/scratch/${USER:0:1}/$USER).
 
-output_dir: ${MAREX_SCRATCH}/marEx/examples/gridded   # detect writes here, track reads and writes here
-scratch_dir: ${MAREX_SCRATCH}/marEx/batch             # Dask spill (dask/) and streaming staging (staging/)
+output_dir: ${MAREX_SCRATCH}/marEx_data/output/examples/gridded   # detect writes here, track reads and writes here
+scratch_dir: ${MAREX_SCRATCH}/marEx_data/scratch/batch            # Dask spill (dask/) and streaming staging (staging/)
 
 dask_config:
   distributed.admin.large-graph-warning-threshold: 1GB   # graphs of a few hundred MB are expected at this scale
@@ -80,7 +80,7 @@ track:
 
 # Merged over the rest of the file by --smoke: checks the plumbing in a few minutes
 smoke:
-  output_dir: ${MAREX_SCRATCH}/marEx/examples/gridded_smoke
+  output_dir: ${MAREX_SCRATCH}/marEx_data/scratch/runs/gridded_smoke
   input: {time: [1982-01-01, 1986-12-31]}
   detect:
     cluster: {type: local, n_workers: 8, threads_per_worker: 1, memory_limit: 7GB}

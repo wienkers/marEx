@@ -2,8 +2,8 @@
 # regional/01_preprocess_extremes.ipynb and regional/02_id_track_events.ipynb.
 # The input is read from the EERIE intake catalogue (data on DKRZ Levante); elsewhere point `input.path` at a store.
 
-output_dir: ${MAREX_SCRATCH}/marEx/examples/regional
-scratch_dir: ${MAREX_SCRATCH}/marEx/batch
+output_dir: ${MAREX_SCRATCH}/marEx_data/output/examples/regional
+scratch_dir: ${MAREX_SCRATCH}/marEx_data/scratch/batch
 
 dask_config:
   distributed.admin.large-graph-warning-threshold: 1GB
@@ -65,7 +65,7 @@ track:
         nn_partitioning: true
 
 smoke:
-  output_dir: ${MAREX_SCRATCH}/marEx/examples/regional_smoke
+  output_dir: ${MAREX_SCRATCH}/marEx_data/scratch/runs/regional_smoke
   input: {time: [1982-01-01, 1986-12-31]}
   detect:
     cluster: {type: local, n_workers: 8, threads_per_worker: 1, memory_limit: 7GB}

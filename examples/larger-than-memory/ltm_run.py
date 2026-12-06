@@ -57,7 +57,7 @@ def parse_args():
     p.add_argument(
         "--stall-minutes", type=float, default=0, help="stop the run if the scheduler makes no progress for this long (0: never)"
     )
-    p.add_argument("--out-dir", type=Path, default=SCRATCH / "marEx" / "ltm")
+    p.add_argument("--out-dir", type=Path, default=SCRATCH / "marEx_data" / "scratch" / "ltm")
     p.add_argument("--label", default=None, help="name of this run (default: <stage>_<years>y_<mode>)")
     args = p.parse_args()
     if SMOKE:
