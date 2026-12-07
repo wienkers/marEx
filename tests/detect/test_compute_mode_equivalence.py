@@ -19,8 +19,10 @@ ran on before.
 """
 
 import dask
+import dask.array as da
 import numpy as np
 import pytest
+import xarray as xr
 
 import marEx
 from marEx.core.compute_mode import clear_staging
@@ -182,3 +184,42 @@ class TestUnstructuredEquivalence:
                 assert_identical(ref, streamed, "streaming/unstructured")
             finally:
                 clear_staging(streamed)
+
+
+@pytest.mark.parametrize("layer_units,data_units", [("days since 2020-01-01", "days"), ("hours", "seconds")])
+def test_private_staging_keeps_numeric_cf_axes_and_anomalies(tmp_path, layer_units, data_units):
+    rng = np.random.default_rng(42)
+    nt = 370
+    data = rng.normal(size=(nt, 2, 2, 2)).astype(np.float32)
+    offsets = da.from_array(np.arange(nt).view("timedelta64[D]"), chunks=30)
+    source = xr.DataArray(
+        data,
+        dims=("time", "level", "lat", "lon"),
+        coords={
+            "time": xr.date_range("2000-01-01", periods=nt),
+            "level": ("level", np.array([3, 5], dtype=np.int32), {"units": layer_units}),
+            "offset": ("time", offsets),
+            "lat": [-10.0, 10.0],
+            "lon": [0.0, 10.0],
+        },
+        attrs={"units": data_units},
+    ).chunk({"time": 30})
+    kwargs = _kwargs("detrend_harmonic", "global_percentile", GRID_DIMS)
+    with xr.set_options(keep_attrs=True):
+        baseline = marEx.preprocess_data(source, compute_mode="persist", **kwargs).compute()
+        for mode in ("lazy", "streaming"):
+            result = marEx.preprocess_data(source, compute_mode=mode, scratch_dir=str(tmp_path), **kwargs)
+            try:
+                for name in ("dat_anomaly", "thresholds", "extreme_events"):
+                    variable = result[name].compute()
+                    assert np.isfinite(variable.values).all()
+                    xr.testing.assert_identical(variable, baseline[name])
+                assert result.dat_anomaly.dtype == source.dtype
+                assert result.dat_anomaly.attrs == {}
+                assert result.level.dtype == source.level.dtype
+                xr.testing.assert_identical(result.level.variable, source.level.variable)
+                assert result.offset.dtype == source.offset.dtype
+                np.testing.assert_array_equal(result.offset.data.compute().view("i8"), source.offset.data.compute().view("i8"))
+            finally:
+                if mode == "streaming":
+                    clear_staging(result)

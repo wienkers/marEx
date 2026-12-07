@@ -175,7 +175,7 @@ def remap_coordinates(
     Map centroids from lat=[-180,180] back into original lat/lon units & range.
     """
     # Re-assign original coordinates from original marEx input
-    events_ds = events_ds.assign_coords({ycoord: lat_init.compute(), xcoord: lon_init.compute()})
+    events_ds = events_ds.assign_coords({ycoord: lat_init.variable.compute(), xcoord: lon_init.variable.compute()})
 
     if "centroid" in events_ds.data_vars:
         # Remap centroids to original coordinate system

@@ -57,67 +57,146 @@ _CF_DATETIME_UNITS = {
 }
 
 
-def _is_cftime_coord(obj: Union[xr.DataArray, xr.Dataset], name: str, coord: xr.DataArray) -> bool:
-    if isinstance(obj.indexes.get(name), xr.CFTimeIndex):
+def _is_cftime_coord(obj: Union[xr.DataArray, xr.Dataset], name: str, var: xr.Variable) -> bool:
+    if name in obj.xindexes and isinstance(obj.indexes[name], xr.CFTimeIndex):
         return True
-    if "calendar" in coord.encoding or "calendar" in coord.attrs:
+    if "calendar" in var.encoding or "calendar" in var.attrs:
         return True
-    if coord.size == 0:
+    if var.size == 0:
         return False
-    sample = np.asarray(coord.isel({d: slice(0, min(8, coord.sizes[d])) for d in coord.dims}).values).ravel()
-    non_null = [item for item in sample if item is not None]
-    return bool(non_null) and hasattr(non_null[0], "calendar")
+    sample = var.isel({dim: slice(0, 8) for dim in var.dims}).values.ravel()
+    return any(hasattr(item, "calendar") for item in sample)
 
 
 def prepare_zarr_datetime_coords(ds: xr.Dataset) -> xr.Dataset:
-    """Prepare NumPy datetime64 coordinates for Zarr without changing the source encodings."""
-    coerced = {}
-    for cname, coord in ds.coords.items():
-        if coord.dtype.kind == "M":
-            raw_unit = np.datetime_data(coord.dtype)[0]
+    """Prepare a private Zarr copy of the dataset with fresh variable encodings."""
+    coords = {}
+    data_vars = {}
+    prepared = ds.copy(deep=False)
+    for name, var in prepared.variables.items():
+        kind = var.dtype.kind
+        if kind == "M":
+            raw_unit, step = np.datetime_data(var.dtype)
             if raw_unit not in _CF_DATETIME_UNITS:
-                target_dt = "datetime64[s]" if raw_unit in ("Y", "M", "W") else "datetime64[ns]"
-                coerced[cname] = coord.astype(target_dt)
-    if coerced:
-        ds = ds.assign_coords(coerced)
-    ds = ds.copy(deep=False)
-    for coord in ds.coords.values():
-        if coord.dtype.kind == "M":
-            unit = _CF_DATETIME_UNITS[np.datetime_data(coord.dtype)[0]]
-            coord.encoding = {"units": f"{unit} since 1970-01-01", "dtype": np.int64}
-    return ds
+                unit = "s" if raw_unit in ("Y", "M", "W") else "ns"
+            else:
+                unit = raw_unit
+            if unit != raw_unit or step != 1:
+                var = var.astype(f"datetime64[{unit}]")
+                (coords if name in ds.coords else data_vars)[name] = var
+            var.encoding = {"units": f"{_CF_DATETIME_UNITS[unit]} since 1970-01-01", "dtype": np.int64}
+        elif kind == "m":
+            # A view preserves the integer counts, including NaT, without rescaling or
+            # running the CF encoder on units it cannot represent.
+            raw = xr.Variable(var.dims, var.data.view("int64"), dict(var.attrs), fastpath=True)
+            raw.encoding = {"dtype": np.dtype("int64"), "_FillValue": None}
+            (coords if name in ds.coords else data_vars)[name] = raw
+        elif kind == "O" and _is_cftime_coord(ds, name, var):
+            # With no prescribed units, xarray encodes cftime in integer microseconds,
+            # avoiding precision loss from float64 days far from the reference epoch.
+            var.encoding = {key: value for key, value in var.encoding.items() if key == "calendar"}
+        else:
+            var.encoding = {"_FillValue": None} if kind in ("f", "i", "u") and "_FillValue" not in var.attrs else {}
+    if coords:
+        prepared = prepared.assign_coords(coords)
+    if data_vars:
+        prepared = prepared.assign(data_vars)
+    return prepared
 
 
 def datetime_coordinate_dtypes(obj: Union[xr.DataArray, xr.Dataset]) -> dict[str, str]:
-    """Record NumPy datetime units and cftime coordinates without loading full arrays."""
-    out: dict[str, str] = {}
-    for name, coord in obj.coords.items():
-        if coord.dtype.kind == "M":
-            out[name] = coord.dtype.name
-        elif coord.dtype.kind == "O" and _is_cftime_coord(obj, name, coord):
-            out[name] = "object"
-    return out
+    """Record temporal coordinate and data dtypes without loading full arrays."""
+    variables = (
+        obj.variables
+        if isinstance(obj, xr.Dataset)
+        else {obj.name or "__data__": obj.variable, **{name: coord.variable for name, coord in obj.coords.items()}}
+    )
+    dtypes = {}
+    for name, var in variables.items():
+        dtype = var.dtype
+        if dtype.kind in ("M", "m"):
+            dtypes[name] = dtype.name if np.dtype(dtype.name) == dtype else dtype.str
+        elif dtype.kind == "O" and _is_cftime_coord(obj, name, var):
+            dtypes[name] = "object"
+    return dtypes
 
 
-def open_zarr_with_coordinate_dtypes(path: Union[str, Path], dtypes: dict[str, str], **kwargs) -> xr.Dataset:
-    """Reopen CF coordinates in their original NumPy units or stored cftime calendars."""
-    decoders = {}
-    for name, dtype in dtypes.items():
-        if dtype == "object":
-            decoders[name] = xr.coders.CFDatetimeCoder(use_cftime=True)
-        else:
-            unit = np.datetime_data(np.dtype(dtype))[0]
-            coder_unit = unit if unit in ("s", "ms", "us", "ns") else ("s" if unit in ("Y", "M", "W", "D", "h", "m") else "ns")
-            decoders[name] = xr.coders.CFDatetimeCoder(use_cftime=False, time_unit=coder_unit)
-    reopened = xr.open_zarr(path, decode_times=decoders, **kwargs)
-    # CF decoding can select a finer or pandas-compatible unit; cast back to exact NumPy dtype.
-    restored = {
-        name: coord.variable.astype(dtypes[name])
-        for name, coord in reopened.coords.items()
-        if name in dtypes and coord.dtype.kind == "M" and coord.dtype.name != dtypes[name]
-    }
-    if restored:
-        reopened = reopened.assign_coords(restored)
+def _cf_time_unit(dtype: np.dtype) -> str:
+    unit = np.datetime_data(dtype)[0]
+    if unit in ("s", "ms", "us", "ns"):
+        return unit
+    return "s" if unit in ("Y", "M", "W", "D", "h", "m") else "ns"
+
+
+def _datetime_decoder(dtype: np.dtype):
+    if dtype.kind == "O":
+        return xr.coders.CFDatetimeCoder(use_cftime=True)
+    if dtype.kind == "M":
+        return xr.coders.CFDatetimeCoder(use_cftime=False, time_unit=_cf_time_unit(dtype))
+    return False
+
+
+def open_zarr_with_coordinate_dtypes(
+    path: Union[str, Path],
+    dtypes: Optional[dict[str, str]],
+    *,
+    raw_store: bool = True,
+    exhaustive_dtypes: bool = True,
+    **kwargs,
+) -> xr.Dataset:
+    """Reopen a private store, restoring temporal types from its dtype specification."""
+    reopened = xr.open_zarr(
+        path,
+        decode_times=False,
+        decode_timedelta=False,
+        mask_and_scale=False,
+        use_zarr_fill_value_as_mask=False if raw_store else None,
+        **kwargs,
+    )
+    temporal = {name: np.dtype(spec) for name, spec in (dtypes or {}).items() if name in reopened.variables}
+    if not raw_store:
+        # Older checkpoints used CF packing and xarray's native timedelta encoding.
+        # When the checkpoint recorded its own dtype map, unlisted datetime-like units belong to numeric variables;
+        # pre-metadata checkpoints fall back to CF datetime decoding for unlisted variables.
+        timedelta_by_dtype = xr.coders.CFTimedeltaCoder(decode_via_units=False, decode_via_dtype=True)
+        unlisted_time = False if exhaustive_dtypes else xr.coders.CFDatetimeCoder()
+        times = (
+            True
+            if dtypes is None
+            else {name: _datetime_decoder(temporal[name]) if name in temporal else unlisted_time for name in reopened.variables}
+        )
+        timedeltas = {
+            name: xr.coders.CFTimedeltaCoder(time_unit=_cf_time_unit(temporal[name]), decode_via_units=True, decode_via_dtype=True)
+            if name in temporal and temporal[name].kind == "m"
+            else timedelta_by_dtype
+            for name in reopened.variables
+        }
+        for var in reopened.variables.values():
+            if "dtype" in var.attrs:
+                var.encoding.pop("dtype", None)
+        reopened = xr.decode_cf(reopened, decode_times=times, decode_timedelta=timedeltas, mask_and_scale=True)
+
+    coords = {}
+    data_vars = {}
+    for name, dtype in temporal.items():
+        var = reopened.variables[name]
+        if raw_store:
+            if dtype.kind == "m":
+                var = xr.Variable(var.dims, var.data.view(dtype), dict(var.attrs), fastpath=True)
+            else:
+                # CF decoding here is isolated so neighbouring numeric variables retain their metadata and values.
+                var = var.copy(deep=False)
+                var.encoding.pop("dtype", None)
+                var = xr.decode_cf(
+                    xr.Dataset({name: var}), decode_times=_datetime_decoder(dtype), decode_timedelta=False, decode_coords=False
+                ).variables[name]
+        if var.dtype.kind == dtype.kind and var.dtype != dtype:
+            var = xr.Variable(var.dims, var.data.astype(dtype), dict(var.attrs), fastpath=True)
+        (coords if name in reopened.coords else data_vars)[name] = var
+    if coords:
+        reopened = reopened.assign_coords(coords)
+    if data_vars:
+        reopened = reopened.assign(data_vars)
     # Align chunked non-dimension coordinates to data_vars chunking so object/auxiliary coords
     # never re-open as a monolithic (nt,) chunk alongside chunked data variables.
     var_chunks: dict[str, tuple[int, ...]] = {}
@@ -133,10 +212,27 @@ def open_zarr_with_coordinate_dtypes(path: Union[str, Path], dtypes: dict[str, s
                     d: var_chunks[d] for d in cvar.dims if d in var_chunks and cvar.chunks[cvar.dims.index(d)] != var_chunks[d]
                 }
                 if target:
-                    rechunked_coords[cname] = cvar.chunk(target)
+                    target_chunks = tuple(target.get(d, c) for d, c in zip(cvar.dims, cvar.chunks))
+                    rechunked_coords[cname] = xr.Variable(
+                        cvar.dims, cvar.data.rechunk(target_chunks), dict(cvar.attrs), fastpath=True
+                    )
         if rechunked_coords:
             reopened = reopened.assign_coords(rechunked_coords)
+    for var in reopened.variables.values():
+        var.encoding = {}
     return reopened
+
+
+def retile_zarr_coords(ds: xr.Dataset) -> xr.Dataset:
+    """Retile irregular lazy coordinate chunks for Zarr, keeping the field's chunks."""
+    coords = {}
+    for name, var in ds.coords.variables.items():
+        if var.chunks is None:
+            continue
+        widths = {dim: max(sizes) for dim, sizes in zip(var.dims, var.chunks) if len(set(sizes[:-1])) > 1 or sizes[-1] > sizes[0]}
+        if widths:
+            coords[name] = var.chunk(widths)
+    return ds.assign_coords(coords) if coords else ds
 
 
 def create_staging_dir(scratch_dir: Union[str, Path]) -> Path:
@@ -524,23 +620,20 @@ class Materialiser:
     @staticmethod
     def _restore(reopened: xr.DataArray, obj: xr.DataArray) -> xr.DataArray:
         """Make a re-opened array substitutable for the one that was staged."""
+        # Restore coordinates omitted from the store or normalised by a pandas index.
+        coords = {
+            name: coord.variable
+            for name, coord in obj.coords.items()
+            if name not in reopened.coords or (coord.dtype.kind in ("M", "m") and reopened[name].dtype != coord.dtype)
+        }
+        if coords:
+            reopened = reopened.assign_coords(coords)
+
         # Drop the round-tripped encoding: re-writing a coordinate that arrived with CF
         # encoding (notably `time`) otherwise conflicts when the caller saves the output.
         for coord in reopened.coords:
             reopened[coord].encoding = {}
         reopened.encoding = {}
-
-        # Restore any non-dimension coordinates zarr did not carry through, so the staged
-        # array is substitutable for the original everywhere downstream.
-        for cname, cvar in obj.coords.items():
-            if cname not in reopened.coords:
-                reopened = reopened.assign_coords({cname: cvar})
-
-        # A round trip decodes datetimes at the reader's default precision, not the input's. Values agree, but
-        # later arrays built from this coordinate would carry a dtype that differs from the other modes.
-        for cname, cvar in obj.coords.items():
-            if np.issubdtype(cvar.dtype, np.datetime64) and reopened[cname].dtype != cvar.dtype:
-                reopened = reopened.assign_coords({cname: cvar})
 
         reopened.attrs.update(obj.attrs)
 

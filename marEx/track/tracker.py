@@ -44,6 +44,7 @@ from ..core.compute_mode import (
     datetime_coordinate_dtypes,
     open_zarr_with_coordinate_dtypes,
     prepare_zarr_datetime_coords,
+    retile_zarr_coords,
 )
 from ..core.encoding import clear_inherited_attrs, clear_store_encoding, write_zarr
 from ..exceptions import ConfigurationError, TrackingError, create_data_validation_error
@@ -64,6 +65,7 @@ logger = get_logger(__name__)
 _TEMP_STORE_PREFIXES = ("marEx_temp_field", "marEx_temp_refresh")
 _TEMP_STORE_MAX_AGE_S = 24 * 3600
 _CHECKPOINT_DATETIME_DTYPES = "marex_datetime_coordinate_dtypes"
+_CHECKPOINT_RAW_STORE = "marex_checkpoint_raw_store"
 
 
 def _prune_stale_temp_stores(temp_dir: str, max_age_s: float = _TEMP_STORE_MAX_AGE_S) -> None:
@@ -93,7 +95,7 @@ def _prune_stale_temp_stores(temp_dir: str, max_age_s: float = _TEMP_STORE_MAX_A
 
 def _match_datetime_precision(ds: Optional[xr.Dataset], dtype: Optional[np.dtype], keep: frozenset = frozenset()) -> None:
     """
-    Give the datetimes derived from the input time axis that axis's precision, in place.
+    Give times derived from the input time axis that axis's precision, in place.
 
     Derived variables can acquire a different precision as xarray constructs them. ``keep`` names the input's
     other datetime coordinates, which retain their own precision.
@@ -106,11 +108,22 @@ def _match_datetime_precision(ds: Optional[xr.Dataset], dtype: Optional[np.dtype
         times = ds.merge_time.values
         if isinstance(times[0], np.ndarray):
             ds["merge_time"] = ds.merge_time.copy(data=np.array([time.item() for time in times], dtype=object))
-    if dtype.kind != "M":
+    if dtype.kind not in ("M", "m"):
         return
     for name in list(ds.variables):
-        if name not in keep and np.issubdtype(ds[name].dtype, np.datetime64) and ds[name].dtype != dtype:
+        if name not in keep and ds[name].dtype.kind == dtype.kind and ds[name].dtype != dtype:
             ds[name] = ds[name].astype(dtype)
+
+
+def _coordinate_attrs(data: xr.DataArray) -> dict:
+    return {name: dict(coord.attrs) for name, coord in data.coords.items() if coord.attrs}
+
+
+def _restore_coordinate_attrs(data: Union[xr.DataArray, xr.Dataset], coord_attrs: dict) -> None:
+    """Keep attributes on coordinates carried through xarray's multi-input operations."""
+    for name, attrs in coord_attrs.items():
+        if name in data.coords:
+            data.coords[name].attrs = {**attrs, **data.coords[name].attrs}
 
 
 def _is_uniform_time_chunking(chunks: Tuple[int, ...]) -> bool:
@@ -634,7 +647,10 @@ class tracker:
         # the descriptive error rather than a bare KeyError from the indexing below.
         _validation.validate_required_coordinates(data_bin, self.timecoord, self.xcoord, self.ycoord)
         self._datetime_coordinate_dtypes = datetime_coordinate_dtypes(data_bin)
-        data_bin = _without_provenance_attrs(data_bin)
+        if self.timecoord != self.timedim and self.timecoord in self._datetime_coordinate_dtypes:
+            self._datetime_coordinate_dtypes.setdefault(self.timedim, self._datetime_coordinate_dtypes[self.timecoord])
+        # Coordinate merges can update variable attributes. Give tracking its own variables.
+        data_bin = _without_provenance_attrs(data_bin.copy(deep=False))
 
         self.lat_init = data_bin[self.ycoord].persist()  # Save in original units
         self.lon_init = data_bin[self.xcoord].persist()
@@ -1060,6 +1076,7 @@ class tracker:
         logger.info(f"Step {current_step}/{total_steps}: Data preprocessing")
         with log_timing(logger, "Data preprocessing", log_memory=True, show_progress=True):
             data_bin_preprocessed, object_stats = self.run_preprocess(checkpoint=checkpoint)
+        coord_attrs = _coordinate_attrs(data_bin_preprocessed)
 
         # Run identification and tracking
         current_step += 1
@@ -1092,6 +1109,7 @@ class tracker:
         # by zarr-python 3.
         clear_store_encoding(events_ds)
         clear_store_encoding(merges_ds)
+        _restore_coordinate_attrs(events_ds, coord_attrs)
         clear_inherited_attrs(events_ds, (self.timedim, self.timecoord, "time_start", "time_end"))
         dtypes = self._datetime_coordinate_dtypes
         time_spec = dtypes.get(self.timecoord, dtypes.get(self.timedim))
@@ -1122,19 +1140,44 @@ class tracker:
     def _write_preprocess_checkpoint(self, data: xr.DataArray, path: str) -> None:
         """Write the field and its coordinate dtype specification to the checkpoint."""
         ds = data.to_dataset(name="data_bin_preproc")
-        ds.attrs[_CHECKPOINT_DATETIME_DTYPES] = datetime_coordinate_dtypes(data)
-        write_zarr(prepare_zarr_datetime_coords(ds), path, mode="w")
+        ds.attrs[_CHECKPOINT_DATETIME_DTYPES] = datetime_coordinate_dtypes(ds)
+        ds.attrs[_CHECKPOINT_RAW_STORE] = True
+        write_zarr(retile_zarr_coords(prepare_zarr_datetime_coords(ds)), path, mode="w", consolidated=False)
 
     def _load_preprocess_checkpoint(self, path: str) -> xr.DataArray:
         """Open the saved field using the checkpoint's datetime types."""
         attrs = zarr.open_group(path, mode="r").attrs
-        # Checkpoints predating dtype metadata can still use the constructor input's types.
-        self._datetime_coordinate_dtypes = attrs.get(_CHECKPOINT_DATETIME_DTYPES, getattr(self, "_datetime_coordinate_dtypes", {}))
-        return open_zarr_with_coordinate_dtypes(
+        raw_store = attrs.get(_CHECKPOINT_RAW_STORE) is True
+        has_stored_dtypes = _CHECKPOINT_DATETIME_DTYPES in attrs
+        input_dtypes = getattr(self, "_datetime_coordinate_dtypes", None)
+        if raw_store:
+            dtypes = attrs.get(_CHECKPOINT_DATETIME_DTYPES, {})
+        elif has_stored_dtypes:
+            # Legacy metadata recorded datetimes only. The input can still identify timedeltas.
+            dtypes = {name: spec for name, spec in (input_dtypes or {}).items() if np.dtype(spec).kind == "m"}
+            dtypes.update(attrs[_CHECKPOINT_DATETIME_DTYPES])
+        else:
+            dtypes = dict(input_dtypes) if input_dtypes is not None else None
+        self._datetime_coordinate_dtypes = dict(dtypes) if dtypes is not None else {}
+        reopened = open_zarr_with_coordinate_dtypes(
             path,
-            self._datetime_coordinate_dtypes,
-            chunks={self.timedim: self.timechunks},
+            dtypes,
+            raw_store=raw_store,
+            exhaustive_dtypes=raw_store or has_stored_dtypes,
+            consolidated=False if raw_store else None,
+            chunks={},
         )["data_bin_preproc"]
+        if self.timechunks and self.timechunks > 0:
+            t_axis = reopened.dims.index(self.timedim)
+            nt = reopened.sizes[self.timedim]
+            q, r = divmod(nt, self.timechunks)
+            expected_chunks = (*((self.timechunks,) * q), *((r,) if r else ())) or (0,)
+            if reopened.chunks is None or reopened.chunks[t_axis] != expected_chunks:
+                reopened = reopened.chunk({self.timedim: self.timechunks})
+        if not raw_store and not has_stored_dtypes:
+            for cname, spec in datetime_coordinate_dtypes(reopened).items():
+                self._datetime_coordinate_dtypes.setdefault(cname, spec)
+        return reopened
 
     def run_preprocess(self, checkpoint: Optional[str] = None) -> Tuple[xr.DataArray, Tuple[float, int, int, float, float, float]]:
         """
@@ -1181,6 +1224,7 @@ class tracker:
 
         # Compute area of initial binary data
         logger.debug("Computing area of initial binary data")
+        coord_attrs = _coordinate_attrs(self.data_bin)
         raw_area = self.compute_area(self.data_bin)
         logger.debug(f"Initial raw area: {raw_area}")
 
@@ -1249,6 +1293,7 @@ class tracker:
             )
 
         # Persist preprocessed data &/or Save checkpoint
+        _restore_coordinate_attrs(data_bin_filtered, coord_attrs)
         if checkpoint and "save" in checkpoint:
             logger.info("Saving preprocessed data to checkpoint")
             with log_timing(logger, "Checkpoint saving"):

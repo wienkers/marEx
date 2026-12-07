@@ -37,6 +37,12 @@ from numpy.typing import NDArray
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from ..core.compute_mode import (
+    datetime_coordinate_dtypes,
+    open_zarr_with_coordinate_dtypes,
+    prepare_zarr_datetime_coords,
+    retile_zarr_coords,
+)
 from ..core.encoding import write_zarr
 from ..exceptions import TrackingError
 from ..logging_config import get_logger
@@ -1810,7 +1816,7 @@ def split_and_merge_objects_parallel(
         # nothing still rewrites a region an earlier run of this chunk changed, or the successor
         # reads stale labels whose hash never matches and stays dirty forever.
         if changed or region_dirty:
-            zarr.open_group(zarr_path, mode="r+")["temp"][t0_abs : t0_abs + n_t, :] = data
+            zarr.open_group(zarr_path, mode="r+")[key][t0_abs : t0_abs + n_t, :] = data
         last_hash = hashlib.blake2b(data[-1].tobytes(), digest_size=16).hexdigest()
         return records, sorted(forwarded), last_hash, boundary_hash, int(max_parents_seen), bool(changed), renames, splits
 
@@ -1858,9 +1864,15 @@ def split_and_merge_objects_parallel(
     zarr_path = temp_field_path
     if os.path.exists(zarr_path):
         shutil.rmtree(zarr_path)
-    pristine = object_id_field_unique.rename("temp")
-    write_zarr(pristine, zarr_path, mode="w")
-    pristine_blocks = pristine.data  # (n_chunks, 1) blocks, persisted or staged upstream
+    orig_name, orig_attrs = object_id_field_unique.name, dict(object_id_field_unique.attrs)
+    key = "temp"
+    while key in object_id_field_unique.coords or key in object_id_field_unique.dims:
+        key = f"_{key}"
+    ds = object_id_field_unique.to_dataset(name=key)
+    dtypes = datetime_coordinate_dtypes(ds)
+    write_zarr(retile_zarr_coords(prepare_zarr_datetime_coords(ds)), zarr_path, mode="w", consolidated=False)
+    del ds
+    pristine_blocks = object_id_field_unique.data  # (n_chunks, 1) blocks, persisted or staged upstream
 
     # Static arrays as single-chunk dask arrays: one key each, moved to a worker once, instead
     # of a numpy copy embedded in every chunk task.
@@ -1876,7 +1888,7 @@ def split_and_merge_objects_parallel(
     neighbours_d = _as_single_chunk(neighbours_int)
 
     def _boundary_slice(t_abs: int) -> NDArray[np.int32]:
-        return np.asarray(zarr.open_group(zarr_path, mode="r")["temp"][t_abs, :], dtype=np.int32)
+        return np.asarray(zarr.open_group(zarr_path, mode="r")[key][t_abs, :], dtype=np.int32)
 
     # -- the loop: run dirty chunks until no boundary or forwarded queue changes -------------
     records_by_chunk: Dict[int, list] = {}
@@ -1989,7 +2001,7 @@ def split_and_merge_objects_parallel(
     if len(temp_sorted):
 
         def _compact_region(t0: int, t1: int) -> int:
-            group = zarr.open_group(zarr_path, mode="r+")["temp"]
+            group = zarr.open_group(zarr_path, mode="r+")[key]
             block = np.asarray(group[t0:t1, :])
             mask = block >= mint_base
             if mask.any():
@@ -2011,12 +2023,16 @@ def split_and_merge_objects_parallel(
             for t, parent, children in all_splits
         ]
 
-    object_id_field_unique = xr.open_zarr(zarr_path, chunks={timedim: chunk_sizes}).temp
-    object_id_field_unique = object_id_field_unique.rename(pristine.name if pristine.name != "temp" else None)
+    object_id_field_unique = open_zarr_with_coordinate_dtypes(zarr_path, dtypes, consolidated=False, chunks={})[key]
+    if object_id_field_unique.chunks[0] != chunk_sizes:
+        object_id_field_unique = object_id_field_unique.chunk({timedim: chunk_sizes})
+    object_id_field_unique.attrs = orig_attrs
+    object_id_field_unique = object_id_field_unique.rename(orig_name)
 
     # -- merge events (same layout as the serial path) ---------------------------------------
     all_records.sort(key=lambda r: r[0])
-    times = object_id_field_unique[timecoord].values
+    time_key = timecoord if timecoord in object_id_field_unique.coords else timedim
+    times = object_id_field_unique[time_key].values
     global_child_ids = [r[1] for r in all_records]
     global_parent_ids = [r[2] for r in all_records]
     global_merge_areas = [r[3] for r in all_records]

@@ -25,7 +25,14 @@ from .. import grid as _grid
 from .. import morphology as _morphology
 from .. import validation as _validation
 from ..objects import _anchor
-from ..tracker import _format_chunk_pattern, _is_uniform_time_chunking, _prune_stale_temp_stores, tracker
+from ..tracker import (
+    _coordinate_attrs,
+    _format_chunk_pattern,
+    _is_uniform_time_chunking,
+    _prune_stale_temp_stores,
+    _restore_coordinate_attrs,
+    tracker,
+)
 from .config import VolumetricDims, align_to_data, check_volumetric_config, prepare_volumetric_data
 from .diagnostics import event_diagnostics
 from .events import cluster_events
@@ -243,6 +250,7 @@ class VolumetricTracker(tracker):
         self.unstructured_grid = False
 
         # Order, rank, depth coordinate, mask and chunking checks.
+        data_bin = data_bin.copy(deep=False)
         as_given = data_bin
         data_bin, wet_mask, self.z_values, self.z_attrs, self.original_dims = prepare_volumetric_data(
             data_bin, mask, self.dims, y_coord=self.ycoord, x_coord=self.xcoord
@@ -265,6 +273,8 @@ class VolumetricTracker(tracker):
 
         _validation.validate_required_coordinates(data_bin, self.timecoord, self.xcoord, self.ycoord)
         self._datetime_coordinate_dtypes = datetime_coordinate_dtypes(data_bin)
+        if self.timecoord != self.timedim and self.timecoord in self._datetime_coordinate_dtypes:
+            self._datetime_coordinate_dtypes.setdefault(self.timedim, self._datetime_coordinate_dtypes[self.timecoord])
         if self.timecoord != self.timedim and (
             self.timedim not in data_bin.indexes or data_bin.indexes[self.timedim].name != self.timecoord
         ):
@@ -514,6 +524,7 @@ class VolumetricTracker(tracker):
 
         # Mask before the morphology too: a True on a dry cell (a boolean that was never masked)
         # would otherwise take part in the closing and fill the wet cells between it and an event.
+        coord_attrs = _coordinate_attrs(self.data_bin)
         data_bin = self.data_bin.where(self.mask, other=False).transpose(*self.dims.internal_order())
         raw_volume = self._total_volume(data_bin)
 
@@ -558,6 +569,7 @@ class VolumetricTracker(tracker):
             )
             del filled
         data_bin_filtered = result.filtered
+        _restore_coordinate_attrs(data_bin_filtered, coord_attrs)
 
         if checkpoint and "save" in checkpoint:
             logger.info("Saving preprocessed data to checkpoint")

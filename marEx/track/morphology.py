@@ -25,6 +25,12 @@ from scipy.ndimage import label as scipy_label
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+from ..core.compute_mode import (
+    datetime_coordinate_dtypes,
+    open_zarr_with_coordinate_dtypes,
+    prepare_zarr_datetime_coords,
+    retile_zarr_coords,
+)
 from ..core.encoding import write_zarr
 from ..exceptions import TrackingError
 from ..logging_config import get_logger
@@ -478,12 +484,25 @@ def refresh_dask_graph(data_bin: xr.DataArray, zarr_path: str) -> xr.DataArray:
     """
     logger.debug("Refreshing Dask task graph...")
 
-    data_bin.name = "temp"
-    write_zarr(data_bin, zarr_path, mode="w")
-    del data_bin
+    orig_name, orig_attrs = data_bin.name, dict(data_bin.attrs)
+    original_coords = dict(data_bin.coords.variables)
+    key = "temp"
+    while key in data_bin.coords or key in data_bin.dims:
+        key = f"_{key}"
+    ds = data_bin.to_dataset(name=key)
+    dtypes = datetime_coordinate_dtypes(ds)
+    write_zarr(retile_zarr_coords(prepare_zarr_datetime_coords(ds)), zarr_path, mode="w", consolidated=False)
+    del data_bin, ds
     gc.collect()
 
-    data_new = xr.open_zarr(zarr_path, chunks={}).temp
+    data_new = open_zarr_with_coordinate_dtypes(zarr_path, dtypes, consolidated=False, chunks={})[key]
+    missing_coords = {name: var.copy(deep=False) for name, var in original_coords.items() if name not in data_new.coords}
+    for var in missing_coords.values():
+        var.encoding = {}
+    if missing_coords:
+        data_new = data_new.assign_coords(missing_coords)
+    data_new.attrs = orig_attrs
+    data_new.name = orig_name
     return data_new
 
 

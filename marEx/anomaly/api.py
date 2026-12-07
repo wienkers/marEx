@@ -276,8 +276,8 @@ def _anomaly_core(
     # each time -- for the default shifting_baseline that is the entire 15-year rolling
     # climatology. This anchor is what makes `compute_mode` mean anything, which is why
     # it belongs to this module rather than to whoever calls it.
-    ds["dat_anomaly"] = materialiser.stage(ds.dat_anomaly, "dat_anomaly")
     clear_inherited_attrs(ds, ("dat_anomaly", "dat_stn", "STD"))
+    ds["dat_anomaly"] = materialiser.stage(ds.dat_anomaly, "dat_anomaly")
     # The mask is a comparison on the input, so it arrives with the input's standard_name,
     # units and valid range, none of which describe a boolean. Give it its own.
     if ds.mask.ndim:

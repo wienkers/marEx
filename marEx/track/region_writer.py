@@ -40,6 +40,7 @@ from ..core.compute_mode import (
     datetime_coordinate_dtypes,
     open_zarr_with_coordinate_dtypes,
     prepare_zarr_datetime_coords,
+    retile_zarr_coords,
 )
 from ..core.encoding import write_zarr
 from ..logging_config import get_logger
@@ -90,17 +91,7 @@ class ObjectIDRegionWriter:
         write_zarr(schema, self.path, mode="w", compute=False, consolidated=False)
         if lazy_coords:
             coords = ds.coords.to_dataset().drop_vars(set(ds.coords) - set(lazy_coords))
-            for name in lazy_coords:
-                coord = coords[name].variable
-                # Zarr allows a shorter final chunk. Retile any irregular axes.
-                widths = {
-                    dim: max(sizes)
-                    for dim, sizes in zip(coord.dims, coord.chunks)
-                    if len(set(sizes[:-1])) > 1 or sizes[-1] > sizes[0]
-                }
-                if widths:
-                    coords[name] = coord.chunk(widths)
-            write_zarr(coords, self.path, mode="a", consolidated=False)
+            write_zarr(retile_zarr_coords(coords), self.path, mode="a", consolidated=False)
         self._initialised = True
         logger.debug(f"Initialised ID-field region store at {self.path}")
 
@@ -126,6 +117,7 @@ class ObjectIDRegionWriter:
         # Coordinates were written by _initialise; a region write must carry only the
         # data variable, or zarr rejects the mismatched coordinate extents.
         ds = ds.drop_vars(list(ds.coords))
+        ds[self.name].encoding = {}
         write_zarr(ds, self.path, region={self.timedim: slice(start, end)}, consolidated=False)
         self._n_written += 1
         self._regions.append((start, end))
@@ -163,11 +155,6 @@ class ObjectIDRegionWriter:
 
         dtypes = datetime_coordinate_dtypes(self._template)
         reopened = open_zarr_with_coordinate_dtypes(self.path, dtypes, consolidated=False, chunks={})[self.name]
-
-        # Drop round-tripped encoding so a later save by the caller does not conflict.
-        for coord in reopened.coords:
-            reopened[coord].encoding = {}
-        reopened.encoding = {}
 
         logger.info(f"ID field staged to {self.path} in {self._n_written} regions")
         return reopened
