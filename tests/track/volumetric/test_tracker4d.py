@@ -755,7 +755,7 @@ def test_duplicate_seam_validation_respects_flipped_depth_and_transposed_dims(tm
     )
     bounds = xr.DataArray(np.array([[10.0, 20.0], [0.0, 10.0]]), dims=("depth", "bnds"), coords={"depth": depth_desc})
 
-    # Dry-only mismatch on deep level (index 0) must be accepted; Dask datetime64[M] must survive checkpoint & streaming.
+    # Dry-only mismatch on deep level (index 0) must be accepted; lazy monthly coord keeps input dtype, dates and output chunks.
     vols_ok = np.full((2, 2, 5), 1e10, dtype=np.float64)
     vols_ok[0, :, 0] = np.nan
     vols_ok[0, :, 4] = 999.0
@@ -770,14 +770,24 @@ def test_duplicate_seam_validation_respects_flipped_depth_and_transposed_dims(tm
         volume_filter_absolute=1.0,
         quiet=True,
     )
+    expected_lazy_dtype = extremes["obs_month"].dtype
+    expected_eager_dtype = extremes["obs_month"].compute().dtype
+    assert expected_lazy_dtype in (np.dtype("datetime64[M]"), np.dtype("datetime64[s]"))
+    assert expected_lazy_dtype != extremes["time"].dtype
+    assert expected_eager_dtype == np.dtype("datetime64[s]")
+    expected_obs_months = np.array(["2020-01-01", "2020-02-01", "2020-03-01", "2020-04-01"], dtype="datetime64[s]")
     trk_ck = marEx.tracker(extremes, wet, temp_dir=str(tmp_path / "ck"), compute_mode="persist", **common)
     trk_ck.run_preprocess(checkpoint="save")
     ev_ck_lazy = trk_ck.run(checkpoint="load")
     ev_st = marEx.tracker(extremes, wet, temp_dir=str(tmp_path / "st"), compute_mode="streaming", **common).run()
     try:
-        assert ev_ck_lazy["obs_month"].dtype == np.dtype("datetime64[M]")
-        assert ev_st["obs_month"].dtype == np.dtype("datetime64[M]")
+        for lazy_result in (ev_ck_lazy, ev_st):
+            assert lazy_result["obs_month"].dtype == expected_lazy_dtype
+            assert lazy_result["obs_month"].chunks == (lazy_result["ID_field"].chunksizes["time"],)
         ev_ck, ev_st_c = ev_ck_lazy.compute(), ev_st.compute()
+        for computed in (ev_ck, ev_st_c):
+            assert computed["obs_month"].dtype == expected_eager_dtype
+            np.testing.assert_array_equal(computed["obs_month"].values, expected_obs_months)
         xr.testing.assert_identical(ev_st_c, ev_ck)
     finally:
         marEx.clear_staging(ev_st)
