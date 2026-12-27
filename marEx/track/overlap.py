@@ -406,6 +406,16 @@ def object_separates_unstructured(
     return _a_piece_touches_two(_cell_pieces(parent_cells, neighbours)[in_parent], shared_water)
 
 
+def _child_survivors(children: List[int], renames: Dict[int, int]) -> List[int]:
+    """Resolve shared children before choosing the smallest surviving ID."""
+    survivors = set()
+    for child in children:
+        while child in renames:
+            child = renames[child]
+        survivors.add(child)
+    return sorted(survivors)
+
+
 def consolidate_object_ids(
     data_t_minus_2: xr.DataArray,
     data_t_minus_1: xr.DataArray,
@@ -445,7 +455,7 @@ def consolidate_object_ids(
     renames : list, optional
         Receives each ``(old_id, kept_id)``.
     splits : list, optional
-        Receives ``(timestep, parent_id, [kept_id, *renamed_ids])`` for each parent that separated.
+        Receives ``(timestep, parent_id, original_child_ids)`` for each parent that separated.
         A rename is not itself a split: the pieces of one partition, or an object already in two
         pieces, also link one parent to several children.
     neighbours : numpy.ndarray, optional
@@ -484,7 +494,7 @@ def consolidate_object_ids(
         return data_t_minus_1, object_props
 
     # Track ID mappings for logging
-    id_mappings = {}  # child_id -> parent_id
+    id_mappings = {}  # child_id -> kept child_id
     candidates: List[Tuple[int, List[int]]] = []
 
     for parent_id in splitting_parents:
@@ -492,35 +502,23 @@ def consolidate_object_ids(
         if parent_id not in object_props:
             continue
 
-        # Get all children for this parent
-        child_mask = backward_overlaps[:, 0] == parent_id
-        children_for_parent = backward_overlaps[child_mask, 1].astype(int)
-
-        # Consolidate all children to use first child_id
-        if len(children_for_parent) > 1:
-            first_child_id = int(children_for_parent[0])
-
-            # Skip if first child doesn't exist in properties
-            if first_child_id not in object_props:
-                continue
-
-            # Rename all other children to first_child_id. One vectorised pass over the
-            # slice for the whole group rather than a full-slice .where() per child.
-            other_children = [int(c) for c in children_for_parent[1:] if int(c) in object_props]
-            if other_children:
-                values = data_t_minus_1.values
-                data_t_minus_1 = data_t_minus_1.copy(
-                    data=np.where(np.isin(values, other_children), first_child_id, values).astype(values.dtype)
-                )
-                for child_id in other_children:
-                    # Remove redundant child_id from object_props
-                    object_props.drop(child_id)
-
-                    # Track the mapping
-                    id_mappings[child_id] = first_child_id
-                    if renames is not None:
-                        renames.append((child_id, first_child_id))
-                candidates.append((int(parent_id), [first_child_id, *other_children]))
+        # Keep the original overlap IDs for the split record. A previous parent
+        # may already have renamed one or more of these children.
+        children = [int(c) for c in backward_overlaps[backward_overlaps[:, 0] == parent_id, 1]]
+        candidates.append((int(parent_id), children))
+        survivors = [s for s in _child_survivors(children, id_mappings) if s in object_props]
+        if len(survivors) > 1:
+            first_child_id, *other_children = survivors
+            values = data_t_minus_1.values
+            data_t_minus_1 = data_t_minus_1.copy(
+                data=np.where(np.isin(values, other_children), first_child_id, values).astype(values.dtype)
+            )
+            for renamed_id, survivor_id in list(id_mappings.items()):
+                if survivor_id in other_children:
+                    id_mappings[renamed_id] = first_child_id
+            for child_id in other_children:
+                object_props.drop(child_id)
+                id_mappings[child_id] = first_child_id
 
             # Recalculate properties for the consolidated object
             consolidated_mask = data_t_minus_1 == first_child_id
@@ -549,6 +547,9 @@ def consolidate_object_ids(
                         cp["centroid"].values[0],
                         cp["centroid"].values[1],
                     )
+
+    if renames is not None:
+        renames.extend(id_mappings.items())
 
     if splits is not None and candidates:
         if unstructured_grid:

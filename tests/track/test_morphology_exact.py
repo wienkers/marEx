@@ -174,7 +174,7 @@ def _gather_reference(values, graph, wet, radius):
     dilated[:, ~wet] = True
     closed = ~dilate(~dilated)
     closed[:, ~wet] = True
-    return dilate(~dilate(~closed))
+    return dilate(~dilate(~closed)) & wet
 
 
 def _assert_unstructured(values, graph, wet, radius):
@@ -243,3 +243,14 @@ def test_unstructured_missing_or_disabled_self_loop(monkeypatch, radius):
     graph = graph.tolil()
     graph[0, 0] = True
     _assert_unstructured(values, graph.tocsr(), wet, radius)
+
+
+def test_empty_channel_stays_empty_through_both_fills():
+    data = xr.DataArray(np.zeros((5, 8), dtype=bool), dims=("time", "cell")).chunk({"time": 2})
+    wet = xr.DataArray([False] * 3 + [True] * 2 + [False] * 3, dims="cell")
+    graph = csr_matrix(np.abs(np.subtract.outer(np.arange(8), np.arange(8))) <= 1)
+    filled = morphology.fill_holes(data, 2, True, graph, "cell", wet, False, None)
+    closed = morphology.fill_time_gaps(filled, 2, 2, "time", None, True, graph, "cell", wet, False)
+    assert closed.chunks == data.chunks
+    assert not closed.any().compute().item()
+    assert not filled.any().compute().item()

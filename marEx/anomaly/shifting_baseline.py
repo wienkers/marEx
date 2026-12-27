@@ -57,7 +57,7 @@ def _compute_anomaly_shifting_baseline(
     # Handle both spatial (2D/3D/4D) and time-series (1D) data, matching the two
     # sibling methods. Without the 1D branch a bare time series raises here.
     if spatial_dims(da, dimensions):
-        mask = np.isfinite(da.isel({dimensions["time"]: 0})).drop_vars({coordinates["time"]})
+        mask = np.isfinite(da.isel({dimensions["time"]: 0}, drop=True))
     else:
         # 1D time series - scalar mask indicating whether any finite values exist
         mask = xr.DataArray(np.any(np.isfinite(da.values)), dims=[], attrs={"description": "Time series validity mask"})

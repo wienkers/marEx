@@ -865,3 +865,125 @@ def test_tracker_signature_shows_the_constructor_arguments():
             super().__init__(data_bin)
 
     assert list(inspect.signature(Custom).parameters) == ["data_bin", "extra"]
+
+
+@pytest.mark.parametrize("units", ["degrees", "radians"])
+@pytest.mark.parametrize("start", [-280, -180, 0, 20])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_native_longitude_branch(start, units, dtype):
+    from marEx.track.grid import remap_coordinates
+
+    scale = np.pi / 180 if units == "radians" else 1.0
+    lon = xr.DataArray((start + np.arange(360) + 0.5) * scale, dims="lon").astype(dtype)
+    lat = xr.DataArray([10.0 * scale], dims="lat")
+    angles = np.array([150.0, 5.0, -10.0, 710.0, start, start + 360, np.nan], dtype=dtype)
+    events = xr.Dataset({"centroid": (("component", "ID"), np.stack([np.full_like(angles, 10), angles]))})
+    events = events.chunk({"ID": 2})
+    result = remap_coordinates(events, lat, lon, units, "lon", "lat")
+    expected = ((angles.astype(float) - start) % 360 + start) * scale
+    np.testing.assert_allclose(result.centroid[1], expected, rtol=0, atol=2 * np.finfo(dtype).eps * 360 * scale)
+    np.testing.assert_allclose(result.centroid[0], 10.0 * scale)
+    assert result.centroid.chunksizes["ID"] == (2, 2, 2, 1)
+    assert result.lon.dims == lon.dims
+    np.testing.assert_array_equal(result.lon, lon)
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("dtype", [np.float64, np.uint16])
+def test_centroid_between_last_and_first_grid_centres(inprocess_client, direction, dtype):
+    lon = np.arange(5, 360, 10, dtype=dtype)[::direction]
+    data = np.zeros((2, 3, lon.size), dtype=bool)
+    data[:, 1, [0, -1]] = True
+    field = xr.DataArray(
+        data, dims=("time", "lat", "lon"), coords={"time": xr.date_range("2001", periods=2), "lat": [-10, 0, 10], "lon": lon}
+    ).chunk({"time": 1})
+    mask = xr.ones_like(field[0], dtype=bool)
+    areas = xr.ones_like(mask, dtype=np.float32).compute()
+    areas[:, 0] = 9
+    events = marEx.tracker(field, mask, cell_areas=areas, R_fill=0, T_fill=0, area_filter_absolute=1, quiet=True).run()
+    np.testing.assert_allclose(events.centroid.isel(component=1), 4 if direction == 1 else 356)
+
+
+@pytest.mark.parametrize("radians", [False, True])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_centroid_keeps_native_endpoints_and_seam_gaps(radians, dtype):
+    from marEx.track.grid import remap_coordinates
+
+    def native(values):
+        return np.deg2rad(values) if radians else values
+
+    upper_180 = float(np.nextafter(dtype(180.0), dtype(-np.inf)))
+    upper_380 = float(np.nextafter(np.float32(380.0), np.float32(-np.inf)))
+    upper_80 = float(np.nextafter(np.float32(80.0), np.float32(-np.inf)))
+    for bounds, angles, want in (
+        ((0, 360), [-0.0, 1e-8, 359.99997, 360], [-0.0, 1e-8, 359.99997, 360]),
+        ((0, 359), [-0.3, 0, 359], [359.7, 0, 359]),
+        ((-179.98, 179.995), [-179.999, -90, 0], [-179.999, -90, 0]),
+        ((-179.5, 179.5), [upper_180], [upper_180]),
+        ((20.5, 379.5), [upper_380], [upper_380]),
+        ((-279.5, 79.5), [upper_80], [upper_80]),
+        ((-180, 180), [-180, 180], [-180, 180]),
+        ((-280, 80), [-280, 80], [-280, 80]),
+        ((90, 450), [90, 450], [90, 450]),
+    ):
+        lon = xr.DataArray(native(np.array(bounds[::-1], dtype=np.float32)), dims="lon")
+        latitudes = np.linspace(-60, 60, len(angles))
+        points = np.array([latitudes, angles], dtype=dtype)
+        events = xr.Dataset({"centroid": (("component", "ID"), points, {"description": "centre"})})
+        units = "radians" if radians else "degrees"
+        out = remap_coordinates(events, xr.DataArray(native(latitudes), dims="lat"), lon, units, "lon", "lat")
+        assert out.centroid.attrs["description"] == "centre"
+        assert out.centroid.dtype == points.dtype
+        expected = np.array([latitudes, want], dtype=dtype)
+        if radians:
+            np.testing.assert_array_max_ulp(out.centroid.values, native(expected), maxulp=1)
+        else:
+            assert out.centroid.values.tobytes() == expected.tobytes()
+
+    # Float64 inclusive grids with float32-rounded tracker centroids keep their upper endpoint.
+    lon64 = xr.DataArray(native(np.arange(361, dtype=np.float64) + 0.1), dims="lon")
+    pts32 = np.array([[0.0], [360.1]], dtype=np.float32)
+    out64 = remap_coordinates(
+        xr.Dataset({"centroid": (("component", "ID"), pts32)}),
+        xr.DataArray(native(np.array([0.0])), dims="lat"),
+        lon64,
+        "radians" if radians else "degrees",
+        "lon",
+        "lat",
+    )
+    if radians:
+        np.testing.assert_array_max_ulp(out64.centroid.values, native(pts32), maxulp=1)
+    else:
+        assert out64.centroid.values.tobytes() == pts32.tobytes()
+
+
+def test_regional_centroids_do_not_change_longitude_branch():
+    data = _small_grid(lon=np.array([200.0, 210, 220, 230])).chunk({"time": 5})
+    tracker = marEx.regional_tracker(
+        data, xr.ones_like(data.isel(time=0), dtype=bool), R_fill=0, area_filter_absolute=1.0, coordinate_units="degrees"
+    )
+    events = xr.Dataset({"centroid": (("component", "ID"), [[1.0], [-140.0]])})
+    xr.testing.assert_identical(tracker._remap_coordinates(events).centroid, events.centroid)
+
+
+@pytest.mark.parametrize(
+    "lon, cols, weights, expected",
+    [
+        (np.r_[np.arange(185.0, 360, 10), np.arange(5.0, 180, 10)], [0, -1], [1.0, 1.0], 180.0),
+        (np.r_[np.arange(0.0, 180, 10), np.arange(-180.0, 0, 10)], [0, -1], [1.0, 1.0], -5.0),
+        (np.r_[np.arange(0.0, 180, 10), np.arange(-180.0, 0, 10)], [0, -1], [9.0, 1.0], -1.0),
+        (np.roll(np.arange(5.0, 360, 10), -1), [34, 35, 0], [3.0, 1.0, 1.0], 1.0),
+    ],
+)
+def test_rolled_longitude_seam_centroid(inprocess_client, lon, cols, weights, expected):
+    data = np.zeros((2, 3, lon.size), dtype=bool)
+    data[:, 1, cols] = True
+    field = xr.DataArray(
+        data, dims=("time", "lat", "lon"), coords={"time": xr.date_range("2001", periods=2), "lat": [-10, 0, 10], "lon": lon}
+    ).chunk({"time": 1})
+    mask = xr.ones_like(field[0], dtype=bool)
+    areas = xr.ones_like(mask, dtype=np.float32).compute()
+    for col, weight in zip(cols, weights):
+        areas[:, col] = weight
+    events = marEx.tracker(field, mask, cell_areas=areas, R_fill=0, T_fill=0, area_filter_absolute=1, quiet=True).run()
+    np.testing.assert_allclose(events.centroid.isel(component=1), expected, atol=1e-5)

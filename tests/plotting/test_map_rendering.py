@@ -804,3 +804,53 @@ def test_single_plot_refuses_an_extra_dimension():
     check(failures, "extra dimension", extra_dimension_raises)
     check(failures, "selected level", selected_level_plots)
     assert_no_failures(failures)
+
+
+@pytest.mark.parametrize("lon", [np.arange(200.0, 160, -10), np.arange(355.0, -1, -5)])
+def test_descending_mesh_splits_the_seam_cell(lon):
+    class Axes:
+        projection = ccrs.PlateCarree()
+
+        def pcolormesh(self, x, y, values, **kwargs):
+            return x, values
+
+    data = np.arange(2 * lon.size).reshape(2, -1)
+    edges, values = pcolormesh_seam_safe(Axes(), lon, np.array([-5, 5]), data)
+    assert np.all(np.diff(edges) < 0)
+    assert np.count_nonzero(edges == 180) == 1
+    np.testing.assert_array_equal(values @ -np.diff(edges), (lon[0] - lon[1]) * data.sum(axis=1))
+
+
+@pytest.mark.parametrize("start", [-180, 0])
+def test_wrapped_mesh_preserves_columns_in_both_directions(start):
+    class Axes:
+        projection = ccrs.PlateCarree()
+
+        def pcolormesh(self, x, y, values, **kwargs):
+            return x, values
+
+    # Start at the seam (both outer cells split), or repeat the inclusive endpoint.
+    lon = np.arange(start, 180 if start == -180 else 365, 5)
+    values = np.arange(2 * lon.size).reshape(2, -1)
+    data = xr.DataArray(values, dims=("lat", "lon"), coords={"lon": lon, "lat": [-5, 5]})
+    wrapped = GriddedPlotter(data).wrap_lon(data)
+    x, y, v = wrapped.lon.values, wrapped.lat.values, wrapped.values
+    edges, result = pcolormesh_seam_safe(Axes(), x, y, v)
+    back, mirrored = pcolormesh_seam_safe(Axes(), x[::-1], y, v[:, ::-1])
+    cuts = [0, len(x) - 1] if start == -180 else [36]
+    assert len(edges) == len(x) + len(cuts) + 1
+    np.testing.assert_array_equal(result, np.repeat(v, 1 + np.isin(np.arange(len(x)), cuts), axis=1))
+    np.testing.assert_array_equal(edges, back[::-1])
+    np.testing.assert_array_equal(result, mirrored[:, ::-1])
+
+
+def test_non_monotone_longitudes_are_forwarded_unchanged():
+    from unittest.mock import MagicMock
+
+    ax = MagicMock()
+    ax.projection.proj4_params = {"lon_0": 0.0}
+    lon, lat, data = np.array([350, 355, 0, 5]), np.array([-5, 5]), np.zeros((2, 4))
+    pcolormesh_seam_safe(ax, lon, lat, data, shading="auto")
+    args, kwargs = ax.pcolormesh.call_args
+    assert args[0] is lon and args[1] is lat and args[2] is data
+    assert kwargs == {"shading": "auto"}

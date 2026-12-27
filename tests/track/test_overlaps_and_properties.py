@@ -950,3 +950,16 @@ def test_areas_are_rounded_float64_sums(inprocess_client, tmp_path):
     check(failures, "object_area", object_area)
     check(failures, "tracked_event_area", tracked_event_area)
     assert_no_failures(failures)
+
+
+@pytest.mark.parametrize("width, length", [(16, 10), (360, 182)])
+def test_wide_arc_centroid_is_rotation_equivariant(width, length):
+    for shift in range(0, width, width // 4):
+        columns = (np.arange(length) + (width - length) // 2 + shift) % width
+        ids = np.zeros((2, width), dtype=np.int32)
+        ids[:, columns] = 1
+        y, x = np.nonzero(ids)
+        child = calculate_partitioned_child_properties(y, x, ids[y, x], width, False)
+        for props in (_structured_props(ids), child):
+            assert props.area.item() == 2 * length
+            assert props.centroid[1].item() == ((width - 1) / 2 + shift) % width

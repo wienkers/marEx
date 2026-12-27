@@ -97,11 +97,10 @@ def _consolidate_slice(
 
     A parent at ``ids_prev`` that overlaps two or more objects at ``ids_cur`` (each pair at
     ``overlap / min(area) >= overlap_threshold``) hands all of them the smallest child ID, so a
-    split keeps one ID per lineage. Parents are visited in ascending ID and the renames compose
-    in that order, with the serial path's skip rules: a group whose first child was already
-    renamed is skipped, and already-renamed children are not renamed again. ``ids_cur`` is
+    split keeps one ID per lineage. Shared children connect all their siblings transitively,
+    regardless of the order in which the parents are visited. ``ids_cur`` is
     relabelled IN PLACE. ``renames``, when given, receives each ``(old_id, kept_id)``. ``splits``,
-    when given with the ``(nv, ncells)`` table ``neighbours``, receives ``(parent, [kept, *renamed])``
+    when given with the ``(nv, ncells)`` table ``neighbours``, receives ``(parent, original_child_ids)``
     for each parent of which one connected piece overlaps its children in two or more connected
     components of all objects' cells at ``ids_cur``.
 
@@ -138,10 +137,8 @@ def _consolidate_slice(
     candidates: List[Tuple[int, List[int]]] = []
     for parent in splitting:
         children = [int(c) for c in pair_child[pair_parent == parent]]
-        first = children[0]
-        if first in target:
-            continue
-        others = [c for c in children[1:] if c not in target]
+        candidates.append((int(parent), children))
+        first, *others = _overlap._child_survivors(children, target)
         if not others:
             continue
         for renamed, survivor in list(target.items()):
@@ -151,7 +148,6 @@ def _consolidate_slice(
             target[c] = first
         if first not in grown:
             grown.append(first)
-        candidates.append((int(parent), [first, *others]))
     grown = [g for g in grown if g not in target]
     if renames is not None:
         renames.extend(target.items())
@@ -188,7 +184,7 @@ def _attach_renames(merge_events: xr.Dataset, renames: List[Tuple[int, int]]) ->
 
 
 def _attach_splits(merge_events: xr.Dataset, times: NDArray, splits: List[Tuple[int, int, List[int]]]) -> None:
-    """Add the split records to the merge dataset, in place, from ``(time index, parent, [kept, *renamed])`` rows."""
+    """Add the split records to the merge dataset, in place, from ``(time index, parent, original_child_ids)`` rows."""
     n_splits = len(splits)
     width = max((len(children) for _, _, children in splits), default=1)
     children = np.full((n_splits, width), -1, dtype=np.int32)
@@ -811,37 +807,26 @@ def cluster_rename_objects_and_props(
                     # Calculate area-weighted y centroid (latitude)
                     centroid_y_pix = np.sum(y_indices * pixel_areas) / total_area
 
-                    # Calculate area-weighted x centroid (longitude) - handle wrapping if needed
-                    if not regional_mode:
-                        # Check if object is near both edges (wrapping around periodic boundary).
-                        # Scale the margin so it never exceeds a quarter of the grid width (a fixed
-                        # 100-column margin flags every object on grids with <=200 longitude points).
-                        edge_margin = min(100, nx // 4)
-                        near_left = np.any(x_indices < edge_margin)
-                        near_right = np.any(x_indices >= nx - edge_margin)
-
-                        if near_left and near_right:
-                            # Object wraps around - adjust coordinates
-                            x_adjusted = x_indices.copy().astype(np.float64)
-                            right_side = x_indices > nx / 2
-                            x_adjusted[right_side] -= nx
-
-                            # Area-weighted mean with adjusted coordinates
-                            centroid_x_pix = np.sum(x_adjusted * pixel_areas) / total_area
-
-                            # Ensure centroid is positive
-                            if centroid_x_pix < 0:
-                                centroid_x_pix += nx
-                        else:
-                            # No wrapping - standard area-weighted calculation
-                            centroid_x_pix = np.sum(x_indices * pixel_areas) / total_area
-                    else:
-                        # Regional mode - no wrapping, area-weighted
-                        centroid_x_pix = np.sum(x_indices * pixel_areas) / total_area
-
-                    # Convert pixel indices to coordinate values
                     centroid_lat = np.interp(centroid_y_pix, np.arange(len(lat_vals)), lat_vals)
-                    centroid_lon = np.interp(centroid_x_pix, np.arange(len(lon_vals)), lon_vals)
+                    if regional_mode or nx < 2:
+                        centroid_x_pix = np.sum(x_indices * pixel_areas) / total_area
+                        centroid_lon = np.interp(centroid_x_pix, np.arange(len(lon_vals)), lon_vals)
+                    else:
+                        x_unwrapped = _objects._unwrap_columns(x_indices, nx)
+                        centroid_x_pix = np.sum(x_unwrapped * pixel_areas) / total_area
+                        if np.isfinite(centroid_x_pix):
+                            # Interpolate between adjacent periodic columns on their nearest common
+                            # turn so ascending, descending, rolled, and unsigned-integer axes agree.
+                            centroid_x_mod = centroid_x_pix % nx
+                            col_lo = int(np.floor(centroid_x_mod)) % nx
+                            col_hi = (col_lo + 1) % nx
+                            frac = centroid_x_mod - np.floor(centroid_x_mod)
+                            lon_lo = float(lon_vals[col_lo])
+                            lon_hi = float(lon_vals[col_hi])
+                            lon_hi -= 360.0 * round((lon_hi - lon_lo) / 360.0)
+                            centroid_lon = lon_lo + frac * (lon_hi - lon_lo)
+                        else:
+                            centroid_lon = np.nan
 
                     centroid_lats[id_idx] = centroid_lat
                     centroid_lons[id_idx] = centroid_lon
@@ -971,7 +956,7 @@ def split_and_merge_objects(
 
     # Initialise merge tracking lists
     renames: List[Tuple[int, int]] = []  # (old ID, kept ID) from each consolidation
-    splits: List[Tuple[int, int, List[int]]] = []  # (time index, parent, [kept, *renamed])
+    splits: List[Tuple[int, int, List[int]]] = []  # (time index, parent, original_child_ids)
     neighbours = neighbours_int.values if unstructured_grid else None
     merge_times = []  # When the merge occurred
     merge_child_ids = []  # Resulting child ID

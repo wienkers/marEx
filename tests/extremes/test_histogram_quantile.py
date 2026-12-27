@@ -554,3 +554,14 @@ def test_a_window_past_the_cycle_pools_each_slot_once():
 
         check(failures, f"slab kernel window={window} mirror={mirror}", kernel)
     assert_no_failures(failures)
+
+
+def test_lower_quantile_inside_first_bin():
+    # Half of the samples are in the first bin, so its midpoint is the first quartile.
+    counts = np.array([[50, 1, 49], [50, 0, 50], [0, 0, 0]])
+    edges = np.array([-5.0, -4.0, -3.0, 3.0])
+    result = H._histogram_quantile_block(counts, edges, 0.25)
+    np.testing.assert_allclose(result, [-4.5, -4.5, np.nan], atol=1e-12, rtol=0)
+    # Quantiles q <= eps (1e-10) must skip empty leading bins rather than saturating at edges[0].
+    tiny_q = H._histogram_quantile_block(np.array([[0, 50, 50], [50, 0, 50], [0, 0, 0]]), edges, 1e-11)
+    np.testing.assert_allclose(tiny_q, [-4.0 + 2e-11, -5.0 + 2e-11, np.nan], atol=1e-12, rtol=0)

@@ -28,22 +28,34 @@ def pcolormesh_seam_safe(ax: Any, lons: np.ndarray, lats: np.ndarray, values: np
     cartopy projection, and grids with no cell across the seam, are passed straight through.
     """
     params = getattr(getattr(ax, "projection", None), "proj4_params", None)
-    lons = np.asarray(lons)
-    if not isinstance(params, dict) or lons.ndim != 1 or lons.size < 2 or np.ndim(lats) != 1 or np.size(lats) < 2:
+    if not isinstance(params, dict) or np.ndim(lons) != 1 or np.size(lons) < 2 or np.ndim(lats) != 1 or np.size(lats) < 2:
         return ax.pcolormesh(lons, lats, values, **kwargs)
 
-    edges = _cell_edges(lons.astype(float))
+    centres = np.asarray(lons, dtype=float)
+    steps = np.diff(centres)
+    # A wrapped global grid can repeat its final centre. A jump across the
+    # dateline, however, makes midpoint edges and a binary search ambiguous.
+    if not (np.all(steps >= 0) or np.all(steps <= 0)):
+        return ax.pcolormesh(lons, lats, values, **kwargs)
+    edges = _cell_edges(centres)
     seam = projection_centre(params) + 180.0
     seams = seam + 360.0 * np.arange(np.ceil((edges.min() - seam) / 360.0), np.floor((edges.max() - seam) / 360.0) + 1)
 
     # Insert each seam that falls strictly inside a cell as an extra edge, duplicating that cell's column.
-    cuts = [(int(np.searchsorted(edges, s)) - 1, s) for s in seams if edges.min() < s < edges.max() and s not in edges]
+    # Search in increasing order while keeping the original column numbering.
+    direction = 1 if edges[0] < edges[-1] else -1
+    ordered = direction * edges
+    cuts = [
+        (int(np.searchsorted(ordered, direction * s)) - 1, s)
+        for s in seams[::direction]
+        if edges.min() < s < edges.max() and s not in edges
+    ]
     if not cuts:
         return ax.pcolormesh(lons, lats, values, **kwargs)
 
     keep = {k: v for k, v in kwargs.items() if k != "shading"}
     new_edges = np.insert(edges, [i + 1 for i, _ in cuts], [s for _, s in cuts])
-    cols = np.insert(np.arange(lons.size), [i for i, _ in cuts], [i for i, _ in cuts])
+    cols = np.insert(np.arange(centres.size), [i for i, _ in cuts], [i for i, _ in cuts])
     return ax.pcolormesh(
         new_edges, _cell_edges(np.asarray(lats, dtype=float)), np.asarray(values)[..., cols], shading="flat", **keep
     )

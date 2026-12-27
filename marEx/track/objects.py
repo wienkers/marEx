@@ -306,6 +306,22 @@ def identify_objects(
     return object_id_field, None, N_objects
 
 
+def _unwrap_columns(columns: NDArray[np.intp], width: int) -> NDArray[np.intp]:
+    """Cut the periodic axis in the largest gap between occupied columns.
+
+    Keep the existing cut on ties, including objects spanning every column.
+    A contiguous arc can cover more than half the grid without crossing the seam.
+    """
+    if columns.size == 0 or np.ptp(columns) <= width // 2:
+        return columns
+    occupied = np.unique(columns)
+    gaps = np.diff(occupied)
+    cut = np.argmax(gaps)
+    if gaps[cut] <= width - occupied[-1] + occupied[0]:
+        return columns
+    return np.where(columns > occupied[cut], columns - width, columns)
+
+
 def calculate_centroid(
     binary_mask: NDArray[np.bool_],
     regional_mode: bool,
@@ -330,42 +346,10 @@ def calculate_centroid(
         # We don't need to adjust centroids for periodic boundaries
         return original_centroid
 
-    # Check if object is near either edge of x dimension. Scale the margin so it never
-    # exceeds a quarter of the grid width: a fixed 100-column margin on a grid with <=200
-    # longitude points marks every object "near both edges" and corrupts mid-domain centroids.
-    edge_margin = min(100, binary_mask.shape[1] // 4)
-    near_left_BC = np.any(binary_mask[:, :edge_margin])
-    near_right_BC = np.any(binary_mask[:, -edge_margin:])
-
-    if original_centroid is None:  # pragma: no cover
-        # Calculate y centroid from scratch
-        y_indices = np.nonzero(binary_mask)[0]
-        y_centroid = np.mean(y_indices)
-    else:
-        y_centroid = original_centroid[0]
-
-    # If object is near both edges, recalculate x-centroid to handle wrapping
-    # N.B.: We calculate _near_ rather than touching, to catch the edge case where the
-    # object may be split and straddling the boundary !
-    if near_left_BC and near_right_BC:
-        # Adjust x coordinates that are near right edge
-        x_indices = np.nonzero(binary_mask)[1]
-        x_indices_adj = x_indices.copy()
-        right_side = x_indices > binary_mask.shape[1] // 2
-        x_indices_adj[right_side] -= binary_mask.shape[1]
-
-        x_centroid = np.mean(x_indices_adj)
-        if x_centroid < 0:  # Ensure centroid is positive
-            x_centroid += binary_mask.shape[1]
-
-    elif original_centroid is None:  # pragma: no cover
-        # Calculate x-centroid from scratch
-        x_indices = np.nonzero(binary_mask)[1]
-        x_centroid = np.mean(x_indices)
-
-    else:
-        x_centroid = original_centroid[1]
-
+    y_indices, x_indices = np.nonzero(binary_mask)
+    y_centroid = y_indices.mean() if original_centroid is None else original_centroid[0]
+    width = binary_mask.shape[1]
+    x_centroid = _unwrap_columns(x_indices, width).mean() % width
     return (y_centroid, x_centroid)
 
 
@@ -409,24 +393,13 @@ def calculate_partitioned_child_properties(
     areas = np.empty(n, dtype=np.int64)
     cy = np.empty(n, dtype=np.float64)
     cx = np.empty(n, dtype=np.float64)
-    half_Nx = Nx // 2
     for i, lab in enumerate(labels):
         sel = new_labels == lab
         ys = y_idx[sel]
         xs = x_idx[sel]
         areas[i] = ys.size
         cy[i] = ys.mean()
-        # Match calculate_centroid: only objects near BOTH x-edges get the wrap adjustment.
-        edge_margin = min(100, Nx // 4)
-        if not regional_mode and np.any(xs < edge_margin) and np.any(xs >= Nx - edge_margin):
-            xs_adj = xs.astype(np.float64)
-            xs_adj[xs > half_Nx] -= Nx
-            x_centroid = xs_adj.mean()
-            if x_centroid < 0:  # keep the centroid in [0, Nx)
-                x_centroid += Nx
-            cx[i] = x_centroid
-        else:
-            cx[i] = xs.mean()
+        cx[i] = xs.mean() if regional_mode else _unwrap_columns(xs, Nx).mean() % Nx
     return xr.Dataset(
         {
             "area": ("ID", areas),
@@ -838,17 +811,10 @@ def calculate_object_properties(
 
             # Handle centroid calculation for objects that wrap around edges
             if wrap_check and len(props_slice["label"]) > 0:
-                # Only objects whose bounding box reaches within edge_margin of BOTH x-edges
-                # can need the wrap adjustment; calculate_centroid returns the regionprops
-                # centroid unchanged for every other object. The bbox is tight, so
-                # "has a pixel left of edge_margin" is exactly "bbox min column < margin"
-                # -- building an `ids == ID` mask for every object in every timestep just to
-                # discover that was the cost here.
-                nx = ids.shape[1]
-                edge_margin = min(100, nx // 4)
-                near_left = np.asarray(props_slice["bbox-1"]) < edge_margin
-                near_right = np.asarray(props_slice["bbox-3"]) > nx - edge_margin
-                wrapping = np.nonzero(near_left & near_right)[0]
+                # A cut through the interior can only shorten an arc wider than half a turn.
+                # The upper bounding-box coordinate is exclusive.
+                span = np.asarray(props_slice["bbox-3"]) - 1 - np.asarray(props_slice["bbox-1"])
+                wrapping = np.flatnonzero(span > ids.shape[1] // 2)
 
                 if wrapping.size > 0:
                     centroid_y = np.asarray(props_slice["centroid-0"], dtype=np.float64)

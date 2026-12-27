@@ -1325,3 +1325,19 @@ def test_split_records_survive_chunk_reruns(client, tmp_path, time_chunk):
     assert (reference["split_event_IDs"].values > 0).all(), "the split row must resolve to an event"
     for name in ("split_time", "split_parent_IDs", "split_child_IDs", "n_split_children", "split_event_IDs"):
         np.testing.assert_array_equal(merges[name].values, reference[name].values, err_msg=name)
+
+
+@pytest.mark.parametrize("left, right", [(1, 2), (2, 1)])
+def test_shared_child_connects_both_splits(left, right):
+    previous = [left] * 5 + [right] * 5
+    current = [10, 10, 0, 0, 11, 11, 0, 0, 12, 12]
+    splits = _consolidate_row(previous, current, True)
+    assert {parent: children for _, parent, children in splits} == {left: [10, 11], right: [11, 12]}
+
+    ids = np.array(current, dtype=np.int32)
+    mesh_splits = []
+    merge_split._consolidate_slice(
+        np.array(previous), ids, np.ones(10, dtype=np.float32), 0.5, neighbours=_chain_neighbours(10), splits=mesh_splits
+    )
+    np.testing.assert_array_equal(ids, np.where(np.array(current) > 0, 10, 0))
+    assert dict(mesh_splits) == {left: [10, 11], right: [11, 12]}

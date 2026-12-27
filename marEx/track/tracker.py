@@ -975,9 +975,7 @@ class tracker:
         self._configure_warnings()
 
     def _remap_coordinates(self, events_ds: xr.Dataset) -> xr.Dataset:
-        """Remap coordinates to original lat/lon values after processing.
-        Map centroids from lat=[-180,180] back into original lat/lon units & range.
-        """
+        """Restore coordinate units and wrap longitudes only for periodic grids."""
         return _grid.remap_coordinates(
             events_ds,
             self.lat_init,
@@ -985,6 +983,7 @@ class tracker:
             self.coordinate_units,
             self.xcoord,
             self.ycoord,
+            wrap_centroid_longitude=not self.regional_mode,
         )
 
     def _configure_warnings(self) -> None:

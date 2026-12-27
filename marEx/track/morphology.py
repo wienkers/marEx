@@ -151,15 +151,14 @@ def _graph_close_open(values, data, indices, indptr, wet, radius, result, queue,
                             tail += 1
 
         for cell in range(n_cells):
-            result[frame, cell] = visited[cell] == 4
+            # Land shields the erosions but must never seed a subsequent fill.
+            result[frame, cell] = wet[cell] and visited[cell] == 4
 
 
 def _unstructured_fill_block(bitmap, sp_data, indices, indptr, mask, *, radius):
     """Close and open a time chunk using push adjacency when all walks can wait."""
     if radius == 0:
-        result = bitmap.copy()
-        result[:, ~mask] = True
-        return result
+        return bitmap & mask
 
     kind = _graph_dilation_kind(sp_data, indices, indptr)
     if kind == 0:
@@ -169,7 +168,7 @@ def _unstructured_fill_block(bitmap, sp_data, indices, indptr, mask, *, radius):
         bitmap = ~sparse_bool_power(~bitmap, sp_data, indices, indptr, radius)
         bitmap[:, ~mask] = True
         bitmap = ~sparse_bool_power(~bitmap, sp_data, indices, indptr, radius)
-        return sparse_bool_power(bitmap, sp_data, indices, indptr, radius)
+        return sparse_bool_power(bitmap, sp_data, indices, indptr, radius) & mask
 
     n_cells = indptr.size - 1
     if kind == 1:

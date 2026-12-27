@@ -748,18 +748,17 @@ def _histogram_quantile_block(
     # First bin whose cumulative CDF reaches q. ``cdf[i]`` is the fraction of samples <=
     # the UPPER edge of bin i, so the quantile is interpolated WITHIN that bin between its
     # histogram edges -- on edges, not bin centres, which removes a systematic
-    # half-bin-width low bias. argmax on an all-False row yields 0, which the clamp below
-    # maps to 1, exactly as the dask expression did.
-    n_bins = len(bin_edges) - 1
-    idx_upper = np.argmax(cdf >= (q - eps), axis=-1)
-    # Clamp so idx_upper-1 >= 0 and idx_upper+1 indexes a valid (finite) upper edge.
-    idx_upper = np.clip(idx_upper, 1, n_bins - 1)
-    idx_lower = idx_upper - 1
-
-    cdf_lower = np.take_along_axis(cdf, idx_lower[..., None], axis=-1)[..., 0]
+    # half-bin-width low bias. At the first edge the cumulative probability is zero;
+    # require cdf > 0 so quantiles q <= eps skip empty leading bins.
+    idx_upper = np.argmax((cdf > 0) & (cdf >= (q - eps)), axis=-1)
+    cdf_lower = np.take_along_axis(cdf, (idx_upper - 1)[..., None], axis=-1)[..., 0]
+    cdf_lower = np.where(idx_upper == 0, 0.0, cdf_lower)
     cdf_upper = np.take_along_axis(cdf, idx_upper[..., None], axis=-1)[..., 0]
     edge_lower = bin_edges[idx_upper]
     edge_upper = bin_edges[idx_upper + 1]
+    if not np.isfinite(bin_edges[0]):
+        # The legacy open-ended first bin has only one finite edge.
+        edge_lower = np.where(idx_upper == 0, edge_upper, edge_lower)
 
     # idx_upper is the FIRST bin to reach q, so cdf_upper >= q > cdf_lower and the
     # denominator is strictly positive (guarded for degenerate all-NaN/constant cells,

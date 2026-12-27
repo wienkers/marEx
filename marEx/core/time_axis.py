@@ -177,8 +177,8 @@ def _step_days(time_coord: xr.DataArray) -> Optional[np.ndarray]:
     if values.size < 2:
         return None
     if np.issubdtype(values.dtype, np.datetime64):
-        diffs = np.diff(values.astype("datetime64[ns]")).astype("timedelta64[s]")
-        return diffs[~np.isnat(diffs)].astype(np.float64) / 86400.0
+        diffs = np.diff(values.astype("datetime64[ns]"))
+        return diffs[~np.isnat(diffs)] / np.timedelta64(1, "D")
     if values.dtype == np.dtype("O"):
         try:
             return np.array([(b - a).total_seconds() for a, b in zip(values[:-1], values[1:])], dtype=np.float64) / 86400.0
@@ -299,7 +299,7 @@ def is_subdaily_axis(da: xr.DataArray, coord_name: str, cycle: Optional[Seasonal
     """
     if cycle is not None:
         return cycle.is_subdaily
-    return bool(_median_step_days(da[coord_name]) < 1.0)
+    return bool(0.0 < abs(_median_step_days(da[coord_name])) < 1.0)
 
 
 def cadence_index_name(da: xr.DataArray, coord_name: str, cycle: Optional[SeasonalCycle] = None) -> str:
@@ -418,8 +418,7 @@ def add_decimal_year(
         )
 
     if subdaily is None:
-        diffs = _step_days(time_coord)
-        subdaily = bool(diffs is not None and diffs.size > 0 and float(np.median(diffs)) < 1.0)
+        subdaily = is_subdaily_axis(da, coord_name)
 
     if _is_cftime_coord(time_coord):
         # cftime / non-standard calendars (noleap, 360_day, ...): pd.to_datetime

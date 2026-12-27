@@ -269,3 +269,19 @@ def test_rejected_configurations(da):
         else:
             failures.append(f"{case}: did not raise")
     assert_no_failures(failures)
+
+
+def test_shifting_baseline_preserves_auxiliary_time_coordinate():
+    da = _gridded(nt=366 + 365, ny=2, nx=2)
+    indexed = da.assign_coords(sample=("time", np.arange(da.sizes["time"])))
+    kwargs = dict(method="shifting_baseline", window_years=1, smooth_days=5, quiet=True)
+    result = marEx.anomaly.compute(indexed, **kwargs)
+    np.testing.assert_array_equal(result.sample, np.arange(366, 731))
+    xr.testing.assert_equal(result.drop_vars("sample"), marEx.anomaly.compute(da, **kwargs))
+
+
+def test_shifting_baseline_requires_a_target_year():
+    from marEx.exceptions import DataValidationError
+
+    with pytest.raises(DataValidationError, match="Insufficient data"):
+        marEx.anomaly.compute(_gridded(nt=731, ny=2, nx=2), method="shifting_baseline", window_years=2, quiet=True)

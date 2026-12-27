@@ -250,11 +250,12 @@ def _anomaly_core(
 
         logger.info(f"Shifting baseline data validation: {total_years} years available ({min_year}-{max_year})")
 
-        if total_years < window_years:
-            logger.error(f"Insufficient data: {total_years} years < {window_years} required")
+        required_years = window_years + 1  # At least one target year must remain after trimming.
+        if total_years < required_years:
+            logger.error(f"Insufficient data: {total_years} years < {required_years} required")
             raise create_data_validation_error(
                 "Insufficient data for shifting_baseline method",
-                details=f"Dataset spans {total_years} years but requires at least {window_years} years",
+                details=f"Dataset spans {total_years} years but requires at least {required_years} years",
                 suggestions=[
                     "Use more years of data to meet minimum requirement",
                     f"Reduce window_years parameter (currently {window_years})",
@@ -262,7 +263,7 @@ def _anomaly_core(
                 ],
                 data_info={
                     "available_years": int(total_years),
-                    "required_years": int(window_years),
+                    "required_years": int(required_years),
                 },
             )
 

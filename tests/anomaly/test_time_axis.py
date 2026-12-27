@@ -452,3 +452,19 @@ def test_add_decimal_year_rejects_nat():
         if problem:
             failures.append(f"{case}: {problem}")
     assert_no_failures(failures)
+
+
+def test_reversed_daily_noon_keeps_whole_days():
+    da = _series(pd.date_range("2000-01-01T12:00", periods=5, freq="D"))
+    reversed_da = da[::-1]
+    assert not is_subdaily_axis(reversed_da, "time")
+    np.testing.assert_array_equal(add_decimal_year(reversed_da).decimal_year, add_decimal_year(da).decimal_year[::-1])
+
+
+def test_reversed_subdaily_preserves_fractional_days():
+    for freq in ("6h", "86399500ms"):
+        da = _series(pd.date_range("2000-01-01T12:00", periods=6, freq=freq))
+        reversed_da = da[::-1]
+        assert is_subdaily_axis(da, "time") is True
+        assert is_subdaily_axis(reversed_da, "time") is True
+        np.testing.assert_allclose(add_decimal_year(reversed_da).decimal_year, add_decimal_year(da).decimal_year[::-1])
