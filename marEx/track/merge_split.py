@@ -822,9 +822,15 @@ def cluster_rename_objects_and_props(
                             col_hi = (col_lo + 1) % nx
                             frac = centroid_x_mod - np.floor(centroid_x_mod)
                             lon_lo = float(lon_vals[col_lo])
-                            lon_hi = float(lon_vals[col_hi])
-                            lon_hi -= 360.0 * round((lon_hi - lon_lo) / 360.0)
-                            centroid_lon = lon_lo + frac * (lon_hi - lon_lo)
+                            if frac == 0.0:
+                                centroid_lon = lon_lo
+                            else:
+                                lon_hi = float(lon_vals[col_hi])
+                                if np.isfinite(lon_lo) and np.isfinite(lon_hi):
+                                    lon_hi -= 360.0 * round((lon_hi - lon_lo) / 360.0)
+                                    centroid_lon = lon_lo + frac * (lon_hi - lon_lo)
+                                else:
+                                    centroid_lon = np.nan
                         else:
                             centroid_lon = np.nan
 

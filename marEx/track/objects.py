@@ -314,7 +314,7 @@ def _unwrap_columns(columns: NDArray[np.intp], width: int) -> NDArray[np.intp]:
     """
     if columns.size == 0 or np.ptp(columns) <= width // 2:
         return columns
-    occupied = np.unique(columns)
+    occupied = np.flatnonzero(np.bincount(columns, minlength=width))
     gaps = np.diff(occupied)
     cut = np.argmax(gaps)
     if gaps[cut] <= width - occupied[-1] + occupied[0]:
@@ -812,19 +812,30 @@ def calculate_object_properties(
             # Handle centroid calculation for objects that wrap around edges
             if wrap_check and len(props_slice["label"]) > 0:
                 # A cut through the interior can only shorten an arc wider than half a turn.
-                # The upper bounding-box coordinate is exclusive.
-                span = np.asarray(props_slice["bbox-3"]) - 1 - np.asarray(props_slice["bbox-1"])
-                wrapping = np.flatnonzero(span > ids.shape[1] // 2)
+                # The upper bounding-box coordinate is exclusive. Count occupied columns inside
+                # each candidate's tight bounding box to avoid full-slice masks and O(n log n) sorts.
+                nx = ids.shape[1]
+                bbox_r0 = np.asarray(props_slice["bbox-0"])
+                bbox_c0 = np.asarray(props_slice["bbox-1"])
+                bbox_r1 = np.asarray(props_slice["bbox-2"])
+                bbox_c1 = np.asarray(props_slice["bbox-3"])
+                wrapping = np.flatnonzero((bbox_c1 - 1 - bbox_c0) > nx // 2)
 
                 if wrapping.size > 0:
-                    centroid_y = np.asarray(props_slice["centroid-0"], dtype=np.float64)
                     centroid_x = np.asarray(props_slice["centroid-1"], dtype=np.float64)
+                    labels_arr = np.asarray(props_slice["label"])
                     for ID_idx in wrapping:
-                        binary_mask = ids == props_slice["label"][ID_idx]
-                        centroid_y[ID_idx], centroid_x[ID_idx] = calculate_centroid(
-                            binary_mask, regional_mode, (centroid_y[ID_idx], centroid_x[ID_idx])
-                        )
-                    props_slice["centroid-0"] = centroid_y
+                        r0, r1 = int(bbox_r0[ID_idx]), int(bbox_r1[ID_idx])
+                        c0, c1 = int(bbox_c0[ID_idx]), int(bbox_c1[ID_idx])
+                        col_counts = np.count_nonzero(ids[r0:r1, c0:c1] == labels_arr[ID_idx], axis=0)
+                        present_local = np.flatnonzero(col_counts)
+                        occupied = c0 + present_local
+                        gaps = np.diff(occupied)
+                        cut = int(np.argmax(gaps))
+                        if gaps[cut] > nx - occupied[-1] + occupied[0]:
+                            weights = col_counts[present_local]
+                            unwrapped = np.where(occupied > occupied[cut], occupied - nx, occupied)
+                            centroid_x[ID_idx] = (np.dot(unwrapped, weights) / weights.sum()) % nx
                     props_slice["centroid-1"] = centroid_x
 
             if bbox_added:

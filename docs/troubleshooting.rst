@@ -159,9 +159,10 @@ marEx checks its arguments before any compute starts. The table lists the common
      - Pass ``cycle=marEx.SeasonalCycle(...)``, or use ``global_percentile``, which does not need
        a cycle.
    * - ``Cannot identify extremes: the anomaly series is empty``
-     - ``shifting_baseline`` trims the first ``window_years`` years, and nothing was left.
-     - Use a longer record or a smaller ``window_years``. A series that does not span
-       ``window_years`` raises ``DataValidationError``.
+     - An empty anomaly DataArray was passed to :func:`marEx.extremes.identify`.
+     - Pass a non-empty anomaly series. In :func:`marEx.preprocess_data`, a record spanning fewer
+       than ``window_years + 1`` calendar years under ``shifting_baseline`` raises
+       ``DataValidationError`` before reaching extremes identification.
    * - ``DataValidationError`` on ``dimensions``
      - A mapping names a non-time dimension without an ``"x"`` entry.
      - Give ``"x"`` (and ``"y"`` for a lat/lon grid). Unstructured data also needs

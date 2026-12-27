@@ -152,7 +152,7 @@ def _graph_close_open(values, data, indices, indptr, wet, radius, result, queue,
 
         for cell in range(n_cells):
             # Land shields the erosions but must never seed a subsequent fill.
-            result[frame, cell] = wet[cell] and visited[cell] == 4
+            result[frame, cell] = wet[cell] & (visited[cell] == 4)
 
 
 def _unstructured_fill_block(bitmap, sp_data, indices, indptr, mask, *, radius):

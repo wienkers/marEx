@@ -883,9 +883,15 @@ def test_native_longitude_branch(start, units, dtype):
     expected = ((angles.astype(float) - start) % 360 + start) * scale
     np.testing.assert_allclose(result.centroid[1], expected, rtol=0, atol=2 * np.finfo(dtype).eps * 360 * scale)
     np.testing.assert_allclose(result.centroid[0], 10.0 * scale)
+    assert result.centroid.chunksizes["component"] == (2,)
     assert result.centroid.chunksizes["ID"] == (2, 2, 2, 1)
     assert result.lon.dims == lon.dims
     np.testing.assert_array_equal(result.lon, lon)
+
+    # Masked NaN entries in unstructured or curvilinear longitude coordinates must not poison valid events.
+    lon_with_nan = xr.DataArray(np.r_[dtype(np.nan), lon.values], dims="ncells")
+    result_nan = remap_coordinates(events, lat, lon_with_nan, units, "lon", "lat")
+    np.testing.assert_array_equal(result_nan.centroid.values, result.centroid.values)
 
 
 @pytest.mark.parametrize("direction", [1, -1])

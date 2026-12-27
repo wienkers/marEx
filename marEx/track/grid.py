@@ -175,27 +175,29 @@ def remap_coordinates(
     Return centroids in the input units and longitude range.
     """
     # Re-assign original coordinates from original marEx input
-    events_ds = events_ds.assign_coords({ycoord: lat_init.variable.compute(), xcoord: lon_init.variable.compute()})
+    lat_var = lat_init.variable.compute()
+    lon_var = lon_init.variable.compute()
+    events_ds = events_ds.assign_coords({ycoord: lat_var, xcoord: lon_var})
 
     if "centroid" in events_ds.data_vars:
         # Remap centroids to original coordinate system
         # (lat, lon) currently in degrees [-90,90], [-180,180]
         # Not persisted: the centroid is already anchored by the tracker (in cluster memory, or
-        # on disk under streaming), and the remap is elementwise.
+        # on disk under streaming), and the remap is fused into a single blockwise kernel.
         centroids = events_ds["centroid"]
-
         attrs = dict(centroids.attrs)
         if wrap_centroid_longitude:
-            centroids_lat = centroids.isel(component=0)
-            centroids_lon = centroids.isel(component=1)
-            lon_min_raw = float(lon_init.min().compute().item())
-            lon_max_raw = float(lon_init.max().compute().item())
+            import dask.array as da
+            from dask.base import is_dask_collection
+
+            lon_vals = np.asarray(lon_var.values)
+            lon_min_raw = float(np.nanmin(lon_vals))
+            lon_max_raw = float(np.nanmax(lon_vals))
             # Compare at the coarser precision of the grid and stored centroids so
             # float32-rounded endpoints on a float64 inclusive grid stay in range.
-            lon_float_dtype = np.result_type(lon_init.dtype, np.float32)
-            centroid_float_dtype = np.result_type(centroids_lon.dtype, np.float32)
+            lon_float_dtype = np.result_type(lon_var.dtype, np.float32)
+            centroid_float_dtype = np.result_type(centroids.dtype, np.float32)
             compare_dtype = np.float32 if np.float32 in (lon_float_dtype, centroid_float_dtype) else np.float64
-            deg_lon = centroids_lon.astype(compare_dtype)
             if coordinate_units == "radians":
                 lon_min, lon_max = np.rad2deg([lon_min_raw, lon_max_raw])
                 abs_endpoints = np.abs(np.asarray([lon_min_raw, lon_max_raw], dtype=lon_float_dtype))
@@ -203,14 +205,9 @@ def remap_coordinates(
                 rad_mid_ulp = 0.25 * float(
                     np.rad2deg(np.spacing(abs_endpoints)).sum() + np.rad2deg(np.spacing(abs_endpoints64)).sum()
                 )
-                rad_lon = np.deg2rad(deg_lon)
-                inside = ((rad_lon >= compare_dtype(lon_min_raw)) & (rad_lon <= compare_dtype(lon_max_raw))) | (
-                    (deg_lon >= compare_dtype(lon_min)) & (deg_lon <= compare_dtype(lon_max))
-                )
             else:
                 lon_min, lon_max = lon_min_raw, lon_max_raw
                 rad_mid_ulp = 0.0
-                inside = (deg_lon >= compare_dtype(lon_min)) & (deg_lon <= compare_dtype(lon_max))
 
             # In the gap between the last and first centres, keep the conventional
             # branch when possible. A float32 pi can lie just outside that branch.
@@ -228,19 +225,44 @@ def remap_coordinates(
                 lower = raw_lower - rad_mid_ulp
                 upper = raw_upper - min(rad_mid_ulp, upper_cap)
 
-            # Choose whole turns in degrees before converting units. Compare directly
-            # against [lower, upper) so subtracting a wider-exponent lower cannot round
-            # 1 ULP below upper into the next turn, keep inclusive endpoints, and preserve -0.0.
-            lon64 = centroids_lon.astype(np.float64)
-            in_branch = (lon64 >= lower) & (lon64 < upper)
-            turns = np.floor((lon64 - lower) / 360.0)
-            turns = xr.where((lon64 >= upper) & (turns == 0), 1.0, turns)
-            turns = xr.where((~in_branch) & (lon64 - 360.0 * turns < lower), turns - 1.0, turns)
-            offset = (360.0 * turns).astype(centroids_lon.dtype)
-            centroids_lon = xr.where(inside | in_branch | (turns == 0), centroids_lon, centroids_lon - offset)
-            centroids = xr.concat([centroids_lat, centroids_lon], dim="component")
-            if coordinate_units == "radians":
-                centroids = np.deg2rad(centroids)
+            comp_axis = centroids.get_axis_num("component")
+            to_radians = coordinate_units == "radians"
+            out_dtype = np.deg2rad(np.empty(0, dtype=centroids.dtype)).dtype if to_radians else centroids.dtype
+            min_cmp, max_cmp = compare_dtype(lon_min), compare_dtype(lon_max)
+            min_rad_cmp, max_rad_cmp = compare_dtype(lon_min_raw), compare_dtype(lon_max_raw)
+
+            def _remap_block(block: np.ndarray) -> np.ndarray:
+                idx = [slice(None)] * block.ndim
+                idx[comp_axis] = 1
+                lon_idx = tuple(idx)
+                c_lon = block[lon_idx]
+                deg_lon = c_lon.astype(compare_dtype, copy=False)
+                inside = (deg_lon >= min_cmp) & (deg_lon <= max_cmp)
+                if to_radians:
+                    rad_lon = np.deg2rad(deg_lon)
+                    inside |= (rad_lon >= min_rad_cmp) & (rad_lon <= max_rad_cmp)
+                # Choose whole turns in degrees before converting units. Compare directly
+                # against [lower, upper) so subtracting a wider-exponent lower cannot round
+                # 1 ULP below upper into the next turn, keep inclusive endpoints, and preserve -0.0.
+                lon64 = c_lon.astype(np.float64, copy=False)
+                in_branch = (lon64 >= lower) & (lon64 < upper)
+                turns = np.floor((lon64 - lower) / 360.0)
+                turns = np.where((lon64 >= upper) & (turns == 0), 1.0, turns)
+                turns = np.where((~in_branch) & (lon64 - 360.0 * turns < lower), turns - 1.0, turns)
+                offset = (360.0 * turns).astype(c_lon.dtype)
+                wrapped_lon = np.where(inside | in_branch | (turns == 0), c_lon, c_lon - offset)
+                out = block.copy()
+                out[lon_idx] = wrapped_lon
+                return np.deg2rad(out) if to_radians else out
+
+            if is_dask_collection(centroids.data):
+                data = centroids.data
+                if len(data.chunks[comp_axis]) > 1:
+                    data = data.rechunk({comp_axis: -1})
+                mapped = da.map_blocks(_remap_block, data, dtype=out_dtype, meta=np.empty((0,) * data.ndim, dtype=out_dtype))
+                centroids = centroids.copy(data=mapped)
+            else:
+                centroids = centroids.copy(data=_remap_block(np.asarray(centroids.data)))
         elif coordinate_units == "radians":
             centroids = np.deg2rad(centroids)
         # The legacy degree output has no units attribute. Preserve its metadata contract

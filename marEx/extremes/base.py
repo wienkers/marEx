@@ -150,9 +150,9 @@ def reject_empty_series(da: xr.DataArray) -> None:
     on the explicit-bins path it survives to a bare `ZeroDivisionError` deeper in the
     histogram; and on the ``method_percentile="exact"`` path, which builds no histogram
     and so never reaches :func:`resolve_bin_spec`, it reached a bare `ZeroDivisionError`
-    too. All three are unintelligible, and the cause is nearly always a baseline window
-    longer than the series it is given (`shifting_baseline` trims the first
-    `window_years` years, so `window_years=3` on 2.7 years of data leaves nothing).
+    too. All three are unintelligible when a caller passes a zero-length slice directly to
+    :func:`marEx.extremes.identify` (for instance after manually trimming a baseline window
+    longer than the record).
 
     Lives outside :func:`resolve_bin_spec` so that the exact path -- which has no bin
     geometry to resolve -- still reports it identically.

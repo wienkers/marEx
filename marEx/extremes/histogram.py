@@ -749,8 +749,9 @@ def _histogram_quantile_block(
     # the UPPER edge of bin i, so the quantile is interpolated WITHIN that bin between its
     # histogram edges -- on edges, not bin centres, which removes a systematic
     # half-bin-width low bias. At the first edge the cumulative probability is zero;
-    # require cdf > 0 so quantiles q <= eps skip empty leading bins.
-    idx_upper = np.argmax((cdf > 0) & (cdf >= (q - eps)), axis=-1)
+    # clamp the search floor to float64 tiny so q <= eps skips empty leading bins in a
+    # single boolean allocation (safe under flush-to-zero, unlike a subnormal floor).
+    idx_upper = np.argmax(cdf >= max(q - eps, float(np.finfo(np.float64).tiny)), axis=-1)
     cdf_lower = np.take_along_axis(cdf, (idx_upper - 1)[..., None], axis=-1)[..., 0]
     cdf_lower = np.where(idx_upper == 0, 0.0, cdf_lower)
     cdf_upper = np.take_along_axis(cdf, idx_upper[..., None], axis=-1)[..., 0]

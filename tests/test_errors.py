@@ -370,7 +370,7 @@ def test_preprocess_rejects_non_finite_data():
 
 
 def test_shifting_baseline_needs_window_years_of_data():
-    """Fewer years than window_years raises DataValidationError naming both year counts, never a bare IndexError."""
+    """Fewer than window_years + 1 calendar years raises DataValidationError naming both year counts, never a bare IndexError."""
     rows = []
     for n_years, window_years in [(2, 15), (3, 5), (2, 50)]:
         field = lazy(daily(365 * n_years))
@@ -381,7 +381,7 @@ def test_shifting_baseline_needs_window_years_of_data():
                 [
                     r"Insufficient data for shifting_baseline method",
                     rf"spans {n_years} years",
-                    rf"requires at least {window_years} years",
+                    rf"requires at least {window_years + 1} years",
                     rf"Reduce window_years parameter \(currently {window_years}\)",
                 ],
                 lambda field=field, window_years=window_years: marEx.preprocess_data(
