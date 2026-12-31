@@ -565,3 +565,47 @@ def test_lower_quantile_inside_first_bin():
     # Quantiles q <= eps (1e-10) must skip empty leading bins rather than saturating at edges[0].
     tiny_q = H._histogram_quantile_block(np.array([[0, 50, 50], [50, 0, 50], [0, 0, 0]]), edges, 1e-11)
     np.testing.assert_allclose(tiny_q, [-4.0 + 2e-11, -5.0 + 2e-11, np.nan], atol=1e-12, rtol=0)
+    for q in (np.float32(1e-10), np.float16(0.0)):
+        result = H._histogram_quantile_block(np.array([[0, 0, 50, 50]]), np.arange(-5.0, 0.0), q)
+        np.testing.assert_array_equal(result, [-3.0 + 2 * float(q)])
+    for dtype in (np.float32, np.float16):
+        gap = H._histogram_quantile_block(np.array([[50, 0, 0, 50]]), np.arange(-2.0, 3.0), dtype(0.5))
+        ref_gap = H._histogram_quantile_block(np.array([[50, 0, 0, 50]]), np.arange(-2.0, 3.0), 0.5)
+        np.testing.assert_array_equal(gap, ref_gap)
+        top = H._histogram_quantile_block(np.array([[0, 1, 99]]), np.array([-4.0, -3.0, -2.0, -1.0]), dtype(1.0))
+        ref_top = H._histogram_quantile_block(np.array([[0, 1, 99]]), np.array([-4.0, -3.0, -2.0, -1.0]), 1.0)
+        np.testing.assert_array_equal(top, ref_top)
+
+
+def test_numpy_scalar_lower_percentile_with_pinned_range():
+    da = anomaly_fixture(n_time=20, n_y=2, n_x=2)
+    values = np.full(da.shape, 0.0625, dtype=np.float32)
+    minima = np.array([[-0.125, -0.25], [-0.375, -0.5]], dtype=np.float32)
+    values[0] = minima
+    da = da.copy(data=values).chunk(da.chunksizes)
+    result = marEx.extremes.identify(
+        da,
+        method="global_percentile",
+        threshold_percentile=np.float32(1e-8),
+        tail="lower",
+        precision=0.0625,
+        max_anomaly=1.0,
+        dimensions=GRID_DIMS,
+    ).compute()
+    np.testing.assert_array_less(minima, result.thresholds)
+    np.testing.assert_array_less(result.thresholds, minima + 0.0625)
+    np.testing.assert_array_equal(result.extreme_events, values == minima)
+
+    # Derived-range and mid/extreme NumPy scalar percentiles must match Python floats.
+    ref50 = marEx.extremes.identify(da, method="global_percentile", threshold_percentile=50.0, dimensions=GRID_DIMS).compute()
+    got50 = marEx.extremes.identify(
+        da, method="global_percentile", threshold_percentile=np.float32(50.0), dimensions=GRID_DIMS
+    ).compute()
+    xr.testing.assert_identical(got50, ref50)
+    assert np.isfinite(
+        marEx.extremes.identify(
+            da, method="global_percentile", threshold_percentile=np.float16(0.0), tail="lower", dimensions=GRID_DIMS
+        )
+        .thresholds.compute()
+        .values
+    ).all()

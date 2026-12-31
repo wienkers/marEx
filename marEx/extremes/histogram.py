@@ -737,6 +737,7 @@ def _histogram_quantile_block(
     materialise in order to index it with a concrete ``idx_upper``.
     """
     eps = 1e-10
+    q = float(q)
     total = hist_block.sum(axis=-1, keepdims=True)
     # Normalise-then-cumulate is load-bearing for golden A. It makes the CDF, and so a
     # threshold, depend at float64 ULP level (~1e-15) on how the samples below it are split

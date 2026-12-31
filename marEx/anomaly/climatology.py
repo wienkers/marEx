@@ -383,9 +383,14 @@ def _subdaily_grid_positions(time_coord: xr.DataArray, stride: int) -> Optional[
         if problem.startswith("a timestep is not a whole number"):
             rounding = f"da['time'] = da['time'].dt.round('{step_seconds}s')"
             snap = [f"If the labels are only slightly off the grid, snap them first: {rounding}"]
+        if stride == 1:
+            step_phrase = "every step"
+        else:
+            suffix = "th" if 10 <= stride % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(stride % 10, "th")
+            step_phrase = f"every {stride}{suffix} step"
         raise ConfigurationError(
             "shifting_baseline cannot smooth this sub-daily time axis by time of day",
-            details=f"Smoothing takes every {stride}th step as the same time of day, but {problem}.",
+            details=f"Smoothing takes {step_phrase} as the same time of day, but {problem}.",
             suggestions=snap
             + [
                 "Regrid the data onto a regular sub-daily axis (missing timesteps may be left out)",
@@ -696,7 +701,7 @@ def smoothed_rolling_climatology(
     caller_chunks = dict(zip(da.dims, da.chunks))
     # The time-of-day window is positional, so a sub-daily axis with missing timesteps is smoothed on
     # its regular grid, the missing steps as NaN, and read back at the original timesteps.
-    positions = _subdaily_grid_positions(da[coordinates["time"]], stride) if stride > 1 else None
+    positions = _subdaily_grid_positions(da[coordinates["time"]], stride) if cycle.is_subdaily else None
     grid_length = da.sizes[timedim] if positions is None else int(positions[-1]) + 1
     # The strided smoother pads both sides of each tile when it can use overlap.
     halo = (smooth_steps - 1) * stride

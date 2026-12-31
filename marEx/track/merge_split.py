@@ -804,16 +804,30 @@ def cluster_rename_objects_and_props(
                     total_area = np.sum(pixel_areas)
                     areas[id_idx] = total_area
 
-                    # Calculate area-weighted y centroid (latitude)
-                    centroid_y_pix = np.sum(y_indices * pixel_areas) / total_area
+                    # Measure displacements from an occupied cell so single rows and columns stay exact.
+                    weights = pixel_areas.astype(np.float64, copy=False)
+                    weight_sum = float(np.sum(weights))
+                    if weight_sum > 0.0:
+                        y0 = int(y_indices[0])
+                        centroid_y_pix = y0 + float(np.sum((y_indices - y0) * weights)) / weight_sum
+                    else:
+                        centroid_y_pix = np.nan
 
                     centroid_lat = np.interp(centroid_y_pix, np.arange(len(lat_vals)), lat_vals)
                     if regional_mode or nx < 2:
-                        centroid_x_pix = np.sum(x_indices * pixel_areas) / total_area
+                        if weight_sum > 0.0:
+                            x0 = int(x_indices[0])
+                            centroid_x_pix = x0 + float(np.sum((x_indices - x0) * weights)) / weight_sum
+                        else:
+                            centroid_x_pix = np.nan
                         centroid_lon = np.interp(centroid_x_pix, np.arange(len(lon_vals)), lon_vals)
                     else:
                         x_unwrapped = _objects._unwrap_columns(x_indices, nx)
-                        centroid_x_pix = np.sum(x_unwrapped * pixel_areas) / total_area
+                        if weight_sum > 0.0:
+                            x0 = int(x_unwrapped[0])
+                            centroid_x_pix = x0 + float(np.sum((x_unwrapped - x0) * weights)) / weight_sum
+                        else:
+                            centroid_x_pix = np.nan
                         if np.isfinite(centroid_x_pix):
                             # Interpolate between adjacent periodic columns on their nearest common
                             # turn so ascending, descending, rolled, and unsigned-integer axes agree.
@@ -827,8 +841,14 @@ def cluster_rename_objects_and_props(
                             else:
                                 lon_hi = float(lon_vals[col_hi])
                                 if np.isfinite(lon_lo) and np.isfinite(lon_hi):
-                                    lon_hi -= 360.0 * round((lon_hi - lon_lo) / 360.0)
-                                    centroid_lon = lon_lo + frac * (lon_hi - lon_lo)
+                                    shift = 360.0 * round((lon_hi - lon_lo) / 360.0)
+                                    cand_lo = lon_lo + frac * ((lon_hi - shift) - lon_lo)
+                                    # Round on the same turn in both axis directions.
+                                    if shift != 0.0:
+                                        cand_hi = cand_lo + shift
+                                        if abs(cand_hi) < abs(cand_lo) or (abs(cand_hi) == abs(cand_lo) and cand_hi < cand_lo):
+                                            cand_lo = cand_hi
+                                    centroid_lon = cand_lo
                                 else:
                                     centroid_lon = np.nan
                         else:

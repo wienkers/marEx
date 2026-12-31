@@ -17,6 +17,7 @@ is reported with its case id and does not hide the others.
 import cftime
 import numpy as np
 import pandas as pd
+import pytest
 import xarray as xr
 
 import marEx
@@ -468,3 +469,38 @@ def test_reversed_subdaily_preserves_fractional_days():
         assert is_subdaily_axis(da, "time") is True
         assert is_subdaily_axis(reversed_da, "time") is True
         np.testing.assert_allclose(add_decimal_year(reversed_da).decimal_year, add_decimal_year(da).decimal_year[::-1])
+
+
+@pytest.mark.parametrize("use_cftime", [False, True])
+@pytest.mark.parametrize(
+    "indices, freq, subdaily",
+    [
+        pytest.param([0, 0, 0, 1], "6h", True, id="triplicated-minimal"),
+        pytest.param(np.repeat(np.arange(12), 3), "6h", True, id="triplicated-multiday"),
+        pytest.param([0, 1, 4, 3, 2], "6h", True, id="folded"),
+        pytest.param([0, 1, 4, 3, 2, 5, 8, 7, 6], "6h", True, id="permuted"),
+        pytest.param(np.repeat(np.arange(4), 3), "D", False, id="triplicated-daily-noon"),
+        pytest.param([0, 0, 0, 0], "6h", False, id="all-identical"),
+    ],
+)
+def test_zero_median_spacing_uses_distinct_timestamps(use_cftime, indices, freq, subdaily):
+    start = "2001-01-01T12:00"
+    periods = max(indices) + 1
+    if use_cftime:
+        times = _cf_range(start, periods, freq, "noleap")
+    else:
+        times = pd.date_range(start, periods=periods, freq=freq).to_numpy(dtype="datetime64[ns]")
+    da = _series(times[indices])
+    assert _median_step_days(da.time) == 0.0
+    assert is_subdaily_axis(da, "time") is subdaily
+
+    elapsed_days = 0.5 + np.asarray(indices) * (1 if freq == "D" else 0.25)
+    expected = elapsed_days if subdaily else np.floor(elapsed_days)
+    np.testing.assert_array_equal(add_decimal_year(da).decimal_year, 2001 + expected / 365)
+
+    if subdaily:
+        grid = da.expand_dims(lat=[1.0], lon=[2.0]).transpose("time", "lat", "lon").chunk({"time": -1})
+        with pytest.raises(ConfigurationError, match="does not support sub-daily data") as err:
+            marEx.anomaly.compute(grid, method="detrend_harmonic", quiet=True)
+        assert err.value.context["step_days"] == 0.25
+        assert "6-hour time axis" in err.value.details

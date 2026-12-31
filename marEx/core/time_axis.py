@@ -288,6 +288,32 @@ def _median_step_days(time_coord: xr.DataArray) -> float:
     return float(np.median(diffs))
 
 
+def _distinct_step_days(time_coord: xr.DataArray) -> float:
+    """Median spacing of sorted distinct timestamps when the signed median is zero."""
+    values = np.asarray(time_coord.values).reshape(-1)
+    if np.issubdtype(values.dtype, np.datetime64):
+        valid = values[~np.isnat(values)].astype("datetime64[ns]")
+        unique = np.unique(valid)
+        if unique.size < 2:
+            return 1.0
+        return float(np.median(np.diff(unique) / np.timedelta64(1, "D")))
+    if values.dtype == np.dtype("O"):
+        valid = [v for v in values.tolist() if not pd.isna(v)]
+        if len(valid) < 2:
+            return 1.0
+        try:
+            unique = sorted(set(valid))
+            if len(unique) < 2:
+                return 1.0
+            steps = np.array([(b - a).total_seconds() for a, b in zip(unique[:-1], unique[1:])], dtype=np.float64) / 86400.0
+            return float(np.median(steps))
+        except (AttributeError, TypeError):
+            diffs = _step_days(time_coord)
+            nonzero = np.abs(diffs[diffs != 0.0]) if diffs is not None else np.empty(0)
+            return float(np.median(nonzero)) if nonzero.size else 1.0
+    return 1.0
+
+
 def is_subdaily_axis(da: xr.DataArray, coord_name: str, cycle: Optional[SeasonalCycle] = None) -> bool:
     """Whether a time axis is finer than daily, without demanding a full cycle.
 
@@ -299,7 +325,10 @@ def is_subdaily_axis(da: xr.DataArray, coord_name: str, cycle: Optional[Seasonal
     """
     if cycle is not None:
         return cycle.is_subdaily
-    return bool(0.0 < abs(_median_step_days(da[coord_name])) < 1.0)
+    step = abs(_median_step_days(da[coord_name]))
+    if step == 0.0:
+        step = _distinct_step_days(da[coord_name])
+    return bool(0.0 < step < 1.0)
 
 
 def cadence_index_name(da: xr.DataArray, coord_name: str, cycle: Optional[SeasonalCycle] = None) -> str:

@@ -213,7 +213,7 @@ def _derive_bin_spec(
     estimate_wanted = threshold_percentile is not None and time_dim is not None and time_dim in da.dims
     reductions = [da.min(), da.max(), da.std()]
     if estimate_wanted:
-        z = NormalDist().inv_cdf(min(max(threshold_percentile / 100.0, 1e-9), 1 - 1e-9))
+        z = NormalDist().inv_cdf(min(max(float(threshold_percentile) / 100.0, 1e-9), 1 - 1e-9))
         cell_threshold = da.mean(time_dim) + z * da.std(time_dim)
         reductions.append(cell_threshold.max() if tail == "upper" else -cell_threshold.min())
     computed = dask.compute(*reductions)
@@ -603,6 +603,10 @@ def _identify_extremes_core(
     bin_spec_out: Optional[list],
 ) -> Tuple[xr.DataArray, xr.DataArray]:
     logger.debug(f"Identifying extremes using {method_extreme} method - {threshold_percentile}th percentile")
+    if isinstance(threshold_percentile, (int, float, np.floating, np.integer)) and not isinstance(
+        threshold_percentile, (bool, np.bool_)
+    ):
+        threshold_percentile = float(threshold_percentile)
     _warn_deprecated_bin_args(max_anomaly, n_bins, stacklevel=4)
 
     # Infer and validate dimensions and coordinates

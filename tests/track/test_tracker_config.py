@@ -24,7 +24,7 @@ from dask import is_dask_collection
 
 import marEx
 from marEx.exceptions import ConfigurationError, CoordinateError, DataValidationError, TrackingError
-from marEx.track.grid import unify_coordinates
+from marEx.track.grid import remap_coordinates, unify_coordinates
 from marEx.track.validation import validate_unstructured_chunking
 
 from ..conftest import released
@@ -871,8 +871,6 @@ def test_tracker_signature_shows_the_constructor_arguments():
 @pytest.mark.parametrize("start", [-280, -180, 0, 20])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_native_longitude_branch(start, units, dtype):
-    from marEx.track.grid import remap_coordinates
-
     scale = np.pi / 180 if units == "radians" else 1.0
     lon = xr.DataArray((start + np.arange(360) + 0.5) * scale, dims="lon").astype(dtype)
     lat = xr.DataArray([10.0 * scale], dims="lat")
@@ -913,8 +911,6 @@ def test_centroid_between_last_and_first_grid_centres(inprocess_client, directio
 @pytest.mark.parametrize("radians", [False, True])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_centroid_keeps_native_endpoints_and_seam_gaps(radians, dtype):
-    from marEx.track.grid import remap_coordinates
-
     def native(values):
         return np.deg2rad(values) if radians else values
 
@@ -993,3 +989,89 @@ def test_rolled_longitude_seam_centroid(inprocess_client, lon, cols, weights, ex
         areas[:, col] = weight
     events = marEx.tracker(field, mask, cell_areas=areas, R_fill=0, T_fill=0, area_filter_absolute=1, quiet=True).run()
     np.testing.assert_allclose(events.centroid.isel(component=1), expected, atol=1e-5)
+
+
+def _track_periodic_cells(lon, cells, coordinate_units="degrees"):
+    lat = np.arange(-2.0, 3.0)
+    if coordinate_units == "radians":
+        lat = np.deg2rad(lat)
+    weights = np.zeros((lat.size, lon.size), dtype=np.float32)
+    for row, col, weight in cells:
+        weights[row, col] = weight
+    field = xr.DataArray(
+        np.broadcast_to(weights > 0, (2, *weights.shape)),
+        dims=("time", "lat", "lon"),
+        coords={"time": xr.date_range("2001", periods=2), "lat": lat, "lon": lon},
+    ).chunk({"time": 1})
+    areas = xr.DataArray(
+        np.where(weights > 0, weights, np.float32(1)), dims=("lat", "lon"), coords=field.isel(time=0, drop=True).coords
+    )
+    mask = xr.ones_like(areas, dtype=bool) & np.isfinite(field.lon)
+    events = marEx.tracker(
+        field, mask, cell_areas=areas, coordinate_units=coordinate_units, R_fill=0, T_fill=0, area_filter_absolute=1, quiet=True
+    ).run()
+    assert events.ID_field.chunks == field.chunks
+    np.testing.assert_array_equal(events.ID_field > 0, field)
+    assert events.sizes["ID"] == 1
+    return events.centroid.sel(component=1).values.ravel()
+
+
+@pytest.mark.parametrize("col", [10, 35])
+@pytest.mark.parametrize("masked_lon", [np.nan, -np.inf, np.inf])
+def test_single_column_centroid_next_to_masked_longitude(inprocess_client, col, masked_lon):
+    lon = np.arange(5.0, 360.0, 10.0)
+    lon[(col + 1) % lon.size] = masked_lon
+    got = _track_periodic_cells(lon, [(1, col, 1.0), (2, col, 0.3)])
+    np.testing.assert_array_equal(got, [lon[col], lon[col]])
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("masked_lon", [-np.inf, np.inf])
+@pytest.mark.parametrize("units", ["degrees", "radians"])
+def test_periodic_centroid_with_distant_masked_infinity(inprocess_client, masked_lon, units):
+    for direction in (1, -1):
+        lon = np.arange(5.0, 360.0, 10.0)[::direction].copy()
+        lon[7] = masked_lon
+        if units == "radians":
+            lon = np.deg2rad(lon)
+        got = _track_periodic_cells(lon, [(2, 0, 1.0), (2, -1, 1.0)], units)
+        np.testing.assert_array_equal(got, [0.0, 0.0])
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_fine_shifted_radian_branch_preserves_last_interior_centroid():
+    lon = xr.DataArray(np.deg2rad(np.arange(-279.875, 80.0, 0.25)).astype(np.float32), dims="lon")
+    lat = xr.DataArray([0.0], dims="lat")
+    interior = np.nextafter(np.float32(80.0), np.float32(-np.inf))
+    degrees = np.array([[0.0, 0.0, 0.0, 0.0], [interior, 80.0, -np.inf, np.inf]], dtype=np.float32)
+    events = xr.Dataset({"centroid": (("component", "ID"), degrees)})
+    expected = np.deg2rad(np.array([interior, -280.0, np.nan, np.nan], dtype=np.float32))
+    native = remap_coordinates(events, lat, lon, "radians", "lon", "lat")
+    np.testing.assert_array_equal(native.centroid.sel(component=1), expected)
+    lazy = remap_coordinates(events.chunk({"component": 1, "ID": 2}), lat, lon, "radians", "lon", "lat")
+    assert lazy.centroid.chunksizes["component"] == (2,)
+    xr.testing.assert_identical(lazy.compute(), native)
+
+    masked = xr.full_like(lon, np.nan)
+    unchanged = remap_coordinates(events, lat, masked, "radians", "lon", "lat")
+    np.testing.assert_array_equal(unchanged.centroid, np.deg2rad(degrees))
+    assert unchanged.centroid.attrs["units"] == "radians"
+
+
+@pytest.mark.parametrize("start, step", [(-280.0, 15.0), (20.0, 5.0)])
+def test_shifted_radian_seam_centroid_is_invariant_to_longitude_direction(inprocess_client, start, step):
+    lon = np.deg2rad(np.arange(start + step / 2, start + 360.0, step)).astype(np.float32)
+    cells = [(2, 0, 1.0), (2, -1, 1.0)]
+    ascending = _track_periodic_cells(lon, cells, "radians")
+    descending = _track_periodic_cells(lon[::-1], cells, "radians")
+    np.testing.assert_array_equal(ascending, descending)
+    expected = np.deg2rad(np.full_like(ascending, start))
+    np.testing.assert_array_max_ulp(ascending, expected, maxulp=1)
+
+
+@pytest.mark.parametrize("units", ["degrees", "radians"])
+def test_seam_centroid_stays_inside_half_open_branch(inprocess_client, units):
+    lon = 0.1 + 0.2 * np.arange(1800)
+    lon = (np.deg2rad(lon) if units == "radians" else lon).astype(np.float32)
+    got = _track_periodic_cells(lon, [(2, 0, 1.0), (2, -1, 1.0)], units)
+    np.testing.assert_array_equal(got, [0.0, 0.0])

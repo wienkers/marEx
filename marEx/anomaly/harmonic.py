@@ -18,6 +18,7 @@ from ..core.seasonal_apply import apply_seasonal_field
 from ..core.time_axis import (
     _DAYS_PER_CALENDAR_YEAR,
     SeasonalCycle,
+    _distinct_step_days,
     _median_step_days,
     add_decimal_year,
     is_subdaily_axis,
@@ -128,7 +129,13 @@ def _compute_anomaly_detrended(
     # a harmonic run fail there would be the same "names the wrong problem" bug the
     # guard itself exists to prevent.
     if remove_harmonics and is_subdaily_axis(da, coordinates["time"], cycle):
-        step_days = _median_step_days(da[coordinates["time"]]) if cycle is None else cycle.step_days
+        if cycle is None:
+            time_coord = da[coordinates["time"]]
+            step_days = abs(_median_step_days(time_coord))
+            if step_days == 0.0:
+                step_days = _distinct_step_days(time_coord)
+        else:
+            step_days = cycle.step_days
         raise ConfigurationError(
             "method_anomaly='detrend_harmonic' does not support sub-daily data",
             details=(

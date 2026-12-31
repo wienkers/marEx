@@ -125,9 +125,14 @@ def unify_coordinates(
     return coordinate_units, data_bin
 
 
+def _coord_rad_to_deg(coord: xr.DataArray) -> xr.DataArray:
+    out_dtype = coord.dtype if np.issubdtype(coord.dtype, np.floating) else np.float64
+    return np.rad2deg(coord.astype(np.float64)).astype(out_dtype)
+
+
 def coordinates_to_degrees(data: xr.DataArray, xcoord: str, ycoord: str) -> xr.DataArray:
     """Convert the given radian coordinates on a copy, leaving unlabelled axes alone."""
-    return data.assign_coords({name: data[name] * 180.0 / np.pi for name in (xcoord, ycoord) if name in data.coords})
+    return data.assign_coords({name: _coord_rad_to_deg(data[name]) for name in (xcoord, ycoord) if name in data.coords})
 
 
 def align_structured_grid(
@@ -186,13 +191,14 @@ def remap_coordinates(
         # on disk under streaming), and the remap is fused into a single blockwise kernel.
         centroids = events_ds["centroid"]
         attrs = dict(centroids.attrs)
-        if wrap_centroid_longitude:
+        lon_vals = np.asarray(lon_var.values)
+        finite_lons = lon_vals[np.isfinite(lon_vals)] if wrap_centroid_longitude else None
+        if finite_lons is not None and finite_lons.size:
             import dask.array as da
             from dask.base import is_dask_collection
 
-            lon_vals = np.asarray(lon_var.values)
-            lon_min_raw = float(np.nanmin(lon_vals))
-            lon_max_raw = float(np.nanmax(lon_vals))
+            lon_min_raw = float(finite_lons.min())
+            lon_max_raw = float(finite_lons.max())
             # Compare at the coarser precision of the grid and stored centroids so
             # float32-rounded endpoints on a float64 inclusive grid stay in range.
             lon_float_dtype = np.result_type(lon_var.dtype, np.float32)
@@ -217,13 +223,29 @@ def remap_coordinates(
             elif lon_min >= -tol and lon_max <= 360.0 + tol:
                 lower, upper = 0.0, 360.0
             else:
-                # Bound only the actual radian-endpoint rounding of the midpoint, capped at
-                # half an ULP of the upper boundary so 1-ULP interior centroids stay inside.
-                raw_lower = (lon_min + lon_max - 360.0) / 2
-                raw_upper = (lon_min + lon_max + 360.0) / 2
-                upper_cap = 0.5 * float(np.spacing(lon_float_dtype.type(abs(raw_upper))))
-                lower = raw_lower - rad_mid_ulp
-                upper = raw_upper - min(rad_mid_ulp, upper_cap)
+                raw_lower = 0.5 * (lon_min + lon_max - 360.0)
+                eff_ulp = rad_mid_ulp
+                if lon_vals.ndim == 1 and 3 <= finite_lons.size <= 65536:
+                    sorted_deg = finite_lons.astype(np.float64)
+                    if coordinate_units == "radians":
+                        sorted_deg = np.rad2deg(sorted_deg)
+                    sorted_deg.sort()
+                    diffs = np.diff(sorted_deg)
+                    mean_step = (sorted_deg[-1] - sorted_deg[0]) / (finite_lons.size - 1)
+                    # On a complete regular grid, averaging the centres reduces radian rounding error.
+                    if (
+                        mean_step > 0.0
+                        and np.max(np.abs(diffs - mean_step)) <= max(1e-3 * mean_step, 1e-4)
+                        and abs(finite_lons.size * mean_step - 360.0) <= 1e-2
+                    ):
+                        raw_lower = float(sorted_deg.mean()) - 180.0
+                        eff_ulp = 2.5 * rad_mid_ulp / np.sqrt(finite_lons.size)
+                # Preserve the width of the branch and keep centroids one ULP below the upper edge inside.
+                raw_upper = raw_lower + 360.0
+                upper_cap = 0.5 * float(np.spacing(compare_dtype(abs(raw_upper))))
+                shift = min(eff_ulp, upper_cap)
+                lower = raw_lower - shift
+                upper = lower + 360.0
 
             comp_axis = centroids.get_axis_num("component")
             to_radians = coordinate_units == "radians"
@@ -245,12 +267,20 @@ def remap_coordinates(
                 # against [lower, upper) so subtracting a wider-exponent lower cannot round
                 # 1 ULP below upper into the next turn, keep inclusive endpoints, and preserve -0.0.
                 lon64 = c_lon.astype(np.float64, copy=False)
-                in_branch = (lon64 >= lower) & (lon64 < upper)
-                turns = np.floor((lon64 - lower) / 360.0)
-                turns = np.where((lon64 >= upper) & (turns == 0), 1.0, turns)
-                turns = np.where((~in_branch) & (lon64 - 360.0 * turns < lower), turns - 1.0, turns)
-                offset = (360.0 * turns).astype(c_lon.dtype)
-                wrapped_lon = np.where(inside | in_branch | (turns == 0), c_lon, c_lon - offset)
+                finite_c = np.isfinite(lon64)
+                safe_lon = np.where(finite_c, lon64, lower)
+                in_branch = finite_c & (safe_lon >= lower) & (safe_lon < upper)
+                turns = np.floor((safe_lon - lower) / 360.0)
+                turns = np.where(finite_c & (safe_lon >= upper) & (turns == 0), 1.0, turns)
+                turns = np.where(finite_c & (~in_branch) & (safe_lon - 360.0 * turns < lower), turns - 1.0, turns)
+                keep_orig = inside | in_branch | (turns == 0)
+                shifted = (safe_lon - 360.0 * turns).astype(c_lon.dtype)
+                shifted = np.where(
+                    (~keep_orig) & (shifted.astype(np.float64) >= upper),
+                    (shifted.astype(np.float64) - 360.0).astype(c_lon.dtype),
+                    shifted,
+                )
+                wrapped_lon = np.where(~finite_c, np.nan, np.where(keep_orig, c_lon, shifted)).astype(c_lon.dtype, copy=False)
                 out = block.copy()
                 out[lon_idx] = wrapped_lon
                 return np.deg2rad(out) if to_radians else out

@@ -15,7 +15,7 @@ import pytest
 import xarray as xr
 
 import marEx
-from marEx.core.time_axis import SeasonalCycle
+from marEx.core.time_axis import SeasonalCycle, infer_cycle
 from marEx.exceptions import ConfigurationError
 
 from ..conftest import assert_no_failures
@@ -278,6 +278,17 @@ def test_shifting_baseline_preserves_auxiliary_time_coordinate():
     result = marEx.anomaly.compute(indexed, **kwargs)
     np.testing.assert_array_equal(result.sample, np.arange(366, 731))
     xr.testing.assert_equal(result.drop_vars("sample"), marEx.anomaly.compute(da, **kwargs))
+
+
+def test_shifting_baseline_rejects_off_grid_subdaily_axis_with_stride_one():
+    time = xr.date_range("2000-01-01", "2003-01-01", freq="57600500ms")
+    da = _gridded(nt=len(time), ny=2, nx=2).assign_coords(time=time)
+    cycle = infer_cycle(da.time)
+    assert cycle.is_subdaily and cycle.steps_per_day == 1
+
+    with pytest.raises(ConfigurationError, match="cannot smooth this sub-daily time axis by time of day") as err:
+        marEx.anomaly.compute(da, method="shifting_baseline", window_years=1, smooth_days=5, quiet=True)
+    assert "Smoothing takes every step as the same time of day" in err.value.details
 
 
 def test_shifting_baseline_requires_a_target_year():
